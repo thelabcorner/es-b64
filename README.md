@@ -307,6 +307,8 @@ Each script writes its report to `%TEMP%\esb64example-0N-report.json` as well.
 
 > **Availability:** the runtime build exposes `atob` and `btoa` only. Every other method is full-build only.
 
+Repeat inputs are memoized in an 8-entry cache. Payloads above 128 KiB skip that cache. Native error codes: `ESB64_ERR_B64_INVALID` 10001, `ESB64_ERR_B64_LATIN1` 10002, `ESB64_ERR_FILE_WRITE` 10003, and `ESB64_ERR_NO_MEM` 10004. The native codec also returns `ESABI_ERR_BAD_ARGUMENTS`; no public header in this package defines its numeric value, so do not branch on a number for it.
+
 ### `atob(text)` / `btoa(text)`
 
 Standard base64. `btoa` throws `InvalidCharacterError` on code points > U+00FF. `atob` implements WHATWG forgiving-base64 (strips ASCII whitespace, tolerates missing padding, rejects `length % 4 == 1` and non-alphabet chars). Both memoize repeat inputs in an 8-entry FIFO (LRU-style repeat cache) (string results are immutable, so hits are safe to share — unlike ESON's parse memo which returns shared object references).
