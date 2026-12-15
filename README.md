@@ -1,6 +1,11 @@
 <div align="center">
 
-# ESB64: Base64 + UTF-8 for Adobe ExtendScript (ES3)
+<picture>
+  <source media="(prefers-reduced-motion: reduce)" srcset="assets/readme-hero/hero-still.svg">
+  <img src="assets/readme-hero/hero.svg" alt="ESB64. UTF-8 bytes. Base64. Twenty-four actual input bits regroup from three bytes into four sextets." width="100%">
+</picture>
+
+Base64 + UTF-8 for Adobe ExtendScript (ES3)
 
 ## ExtendScript Base64 = E.S.B64
 
