@@ -6,7 +6,8 @@ import {
   atob as esb64Atob,
   encodeUtf8,
   decodeUtf8,
-  utf8Encode
+  utf8Encode,
+  utf8Decode
 } from '../src/index';
 
 var iterations: number = parseInt(ESB64_FUZZ_ARGS[0] || '5000', 10);
@@ -127,10 +128,7 @@ for (var r = 0; r < iterations; r++) {
   check('decodeUtf8 roundtrip', encodeOrThrow(function (): any { return decodeUtf8(encodeUtf8(rs)); }), rs);
 }
 
-// 7. decodeUtf8 parity vs TextDecoder on VALID byte streams only. Node's
-//    TextDecoder is ICU-backed and diverges from the WHATWG error grouping on
-//    malformed sequences (ICU emits one FFFD per bad byte); malformed-input
-//    expectations are hardcoded vectors, not oracle-differenced.
+// 7. decodeUtf8 parity vs TextDecoder on valid byte streams.
 //    ignoreBOM: true - TextDecoder strips a leading U+FEFF by default, but
 //    the codec must round-trip BOMs byte-exactly (it's data, not a stream).
 for (var t = 0; t < iterations; t++) {
@@ -165,6 +163,24 @@ for (var n9 = 0; n9 < iterations; n9++) {
   check('encodeUtf8 control-chars parity', encodeOrThrow(function (): any { return encodeUtf8(ctrl); }),
     encodeOrThrow(function (): any { return Buffer.from(ctrl, 'utf8').toString('base64'); }));
   check('decodeUtf8 control-chars roundtrip', encodeOrThrow(function (): any { return decodeUtf8(encodeUtf8(ctrl)); }), ctrl);
+}
+
+// 10. Malformed and arbitrary byte streams: the WHATWG replacement oracle
+// is independent of the ESB64 state machine. Include every two-byte input,
+// then seeded longer sequences, with BOM preserved.
+var oracleDecoder = new TextDecoder('utf-8', { ignoreBOM: true });
+for (var first = 0; first < 256; first++) {
+  for (var second = 0; second < 256; second++) {
+    var pair = String.fromCharCode(first, second);
+    check('utf8Decode exhaustive two-byte parity', utf8Decode(pair),
+      oracleDecoder.decode(Buffer.from(pair, 'binary')));
+  }
+}
+for (var arbitrary = 0; arbitrary < iterations; arbitrary++) {
+  var arbitraryBytes = latin1String(rndInt(128));
+  var expectedUnicode = oracleDecoder.decode(Buffer.from(arbitraryBytes, 'binary'));
+  check('utf8Decode arbitrary bytes', utf8Decode(arbitraryBytes), expectedUnicode);
+  check('decodeUtf8 arbitrary bytes', decodeUtf8(btoa(arbitraryBytes)), expectedUnicode);
 }
 
 console.log('ESB64 fuzz: ' + checks + ' checks, ' + divergences + ' divergence(s), seed ' + seed);

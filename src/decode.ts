@@ -1,7 +1,7 @@
 // atob lane: base64 -> latin1 byte string, WHATWG forgiving-base64 semantics
 // (https://infra.spec.whatwg.org/#forgiving-base64-decode).
 //
-// PERFORMANCE (measured live, ExtendScript 4.5.6): decodeFast unrolls 8
+// PERFORMANCE (measured live, ExtendScript 4.5.6): decodeBody unrolls 8
 // quartets per push (32 chars -> one fromCharCode(24 args) call) into a
 // pre-sized, REUSED buf array (new Array(FLUSH_AT), index counter, never
 // reallocated) flushed at FLUSH_AT=128. Two independent findings drive this:
@@ -20,81 +20,55 @@
 // exec-loop, arithmetic extraction, and packed-value tables - all lost);
 // none of the above touches the input scan, only the output-side cost.
 //
-// Two paths:
-//   fast:   no ASCII whitespace (one native regex scan to decide) - the
-//           common case; gate on length/padding rules, decode straight
-//           through with inline charset checks.
-//   general: whitespace-bearing input; single pass that skips whitespace,
-//           tracks padding and validates inline.
-// Both share the DT/CH lookup tables and the chunked string emit.
+// Validate clean input first. Only failed validation triggers whitespace handling.
 import { DEC_TABLE, BYTE_CHARS } from './tables';
 import { invalidCharacter } from './encode';
-import { makeBigMemo, bigMemoKey, bigMemoGet, bigMemoSet, BIG_MEMO_MAX_CHARS, BigMemo } from './big-memo';
+import { makeMemo, memoGet, memoSet, memoClear } from './big-memo';
 
 export var MEMO_ENTRIES = 8;
-// See encode.ts: property keys > ~80-90K chars hang this engine, so the memo
-// is capped at 32 KiB inputs.
+// Small tier: eight entries up to 32 KiB; large tier: two up to 2 MiB.
 export var MEMO_MAX_CHARS = 1 << 15;
-// buf flush threshold for decodeFast - see the PERFORMANCE note above.
+// buf flush threshold for decodeBody - see the PERFORMANCE note above.
 var FLUSH_AT = 128;
 
-var memoKeys: string[] = [];
-var memoVals: any = {};
+var memo = makeMemo();
 
 // Single-char lookup for decoded bytes: CH[byte] -> 1-char string.
 var CH: string[] = BYTE_CHARS;
 
-// Big-payload tier: see big-memo.ts (hash-keyed, collision-checked).
-var bigMemo: BigMemo = makeBigMemo();
-
 export function atobClearMemo(): void {
-  memoKeys = [];
-  memoVals = {};
+  memoClear(memo);
 }
 
 export function atobLane(text: any): string {
   var raw = String(text);
   var n = raw.length;
   if (n === 0) return '';
-  if (memoEligible(raw, n) && Object.prototype.hasOwnProperty.call(memoVals, raw)) {
-    var hit: any = memoVals[raw];
+  var hit = memoGet(memo, raw, n, MEMO_MAX_CHARS);
+  if (hit !== undefined) {
     if (hit.err) throw hit.value;
     return hit.value;
-  }
-  var bk = '';
-  if (n > MEMO_MAX_CHARS && n <= BIG_MEMO_MAX_CHARS) {
-    bk = bigMemoKey('d', raw, n);
-    var bhit: any = bigMemoGet(bigMemo, bk, raw);
-    if (bhit !== undefined) {
-      if (bhit.err) throw bhit.value;
-      return bhit.value;
-    }
   }
   var result: string;
   var ok = true;
   var err: Error | null = null;
   try {
-    if (WS_RE.test(raw)) {
-      // Whitespace path: strip natively, then the fast path's gates and
-      // charset regex validate the cleaned text (spec strips whitespace
-      // before applying length/padding rules - exact order preserved).
+    var body = validatedBody(raw, n);
+    if (body < 0 && WS_RE.test(raw)) {
       var stripped = raw.replace(WS_RE_G, '');
-      result = decodeFast(stripped, stripped.length);
+      body = validatedBody(stripped, stripped.length);
+      if (body < 0) fail(raw, INVALID_B64);
+      result = decodeBody(stripped, body);
     } else {
-      result = decodeFast(raw, n);
+      if (body < 0) fail(raw, INVALID_B64);
+      result = decodeBody(raw, body);
     }
   } catch (e) {
     ok = false;
     err = e as Error;
     result = '';
   }
-  // On error the memo must store the ERROR OBJECT (the hit path re-throws
-  // it); storing the empty result string would turn the re-throw into a
-  // throw of '' - a silent error-type change.
-  if (n > MEMO_MAX_CHARS && n <= BIG_MEMO_MAX_CHARS) {
-    bigMemoSet(bigMemo, bk, raw, ok ? result : (err as Error), !ok);
-  }
-  setMemo(raw, ok ? result : (err as Error), !ok);
+  memoSet(memo, raw, n, MEMO_MAX_CHARS, MEMO_ENTRIES, ok ? result : err, !ok);
   if (!ok) throw err;
   return result;
 }
@@ -103,48 +77,27 @@ function fail(raw: string, msg: string): never {
   throw invalidCharacter(msg);
 }
 
-// One native scan to pick the path. The JS charCodeAt loop for this measured
-// 1,143 ms on 1.33 MB while the regex scans in 8 ms (~141x faster) - the
-// engine's regex engine runs natively. Simple char class, no alternation-star
-// lookahead patterns (the documented hang risk), so it is linear and safe.
+// WHATWG ASCII whitespace (not vertical tab).
 var WS_RE = /[ \t\n\f\r]/;
 var WS_RE_G = /[ \t\n\f\r]/g;
 
-// Anchored charset gate: base64 alphabet, padding only at the end, run of at
-// most two '='. Single char class inside the star, no alternation, no
-// lookahead - linear and safe. When it passes, every body char is guaranteed
-// in [A-Za-z0-9+/], so the decode loops need NO per-char validation (the
-// 32-comparison check block measured ~0.3-1.3 s/MB of interpreter work).
-// NOTE: the '/' inside the class MUST be escaped - this engine's regex-literal
-// parser treats an unescaped '/' in a class as the terminator (verified live
-// 2026-08-06: /[A-Za-z0-9+/]/ is a SyntaxError; /[A-Za-z0-9+\/]/ parses).
-var B64_RE = /^[A-Za-z0-9+\/]*={0,2}$/;
+var INVALID_B64 = 'atob: the string to be decoded is not correctly encoded';
+var NON_B64_RE = /[^A-Za-z0-9+\/]/;
 
-// No-whitespace path: validate length/padding/charset upfront with O(1)
-// gates + one native regex, then decode straight through with NO per-char
-// validation (the regex guarantees every body char is in the alphabet).
-function decodeFast(raw: string, n: number): string {
-  if ((n & 3) === 1) {
-    fail(raw, 'atob: the string to be decoded is not correctly encoded');
+// Clean inputs require one native scan, including strict padding checks.
+function validatedBody(raw: string, n: number): number {
+  if ((n & 3) === 1) return -1;
+  var body = n;
+  if ((n & 3) === 0 && n > 0 && raw.charCodeAt(n - 1) === 61) {
+    body--;
+    if (body > 0 && raw.charCodeAt(body - 1) === 61) body--;
   }
-  if (!B64_RE.test(raw)) {
-    fail(raw, 'atob: the string to be decoded is not correctly encoded');
-  }
-  // A trailing '=' is only legal when the length is a multiple of 4 (the
-  // strip rule fires at n % 4 == 0; otherwise '=' is an invalid character).
-  if (n >= 1 && raw.charCodeAt(n - 1) === 61 && (n & 3) !== 0) {
-    fail(raw, 'atob: the string to be decoded is not correctly encoded');
-  }
-  var strip = 0;
-  if ((n & 3) === 0) {
-    if (raw.charCodeAt(n - 1) === 61) {
-      strip = (n >= 2 && raw.charCodeAt(n - 2) === 61) ? 2 : 1;
-    }
-  }
-  var body = n - strip;
-  if ((body & 3) === 1) {
-    fail(raw, 'atob: the string to be decoded is not correctly encoded');
-  }
+  if ((body & 3) === 1) return -1;
+  if (NON_B64_RE.test(body === n ? raw : raw.substring(0, body))) return -1;
+  return body;
+}
+
+function decodeBody(raw: string, body: number): string {
   var out: string[] = [];
   var buf: string[] = new Array(FLUSH_AT);
   var bi = 0;
@@ -261,23 +214,4 @@ function decodeFast(raw: string, n: number): string {
     out[out.length] = buf.join('');
   }
   return out.join('');
-}
-
-// See encode.ts: NUL-bearing property keys mis-hit in this engine, so the
-// memo skips them entirely.
-function memoEligible(raw: string, n: number): boolean {
-  if (n > MEMO_MAX_CHARS || raw === '__proto__') return false;
-  return raw.indexOf('\u0000') < 0;
-}
-
-function setMemo(raw: string, value: any, isError: boolean): void {
-  if (!memoEligible(raw, raw.length)) return;
-  if (!Object.prototype.hasOwnProperty.call(memoVals, raw)) {
-    memoKeys[memoKeys.length] = raw;
-    if (memoKeys.length > MEMO_ENTRIES) {
-      delete memoVals[memoKeys[0]];
-      memoKeys.shift();
-    }
-  }
-  memoVals[raw] = { err: isError, value: value };
 }

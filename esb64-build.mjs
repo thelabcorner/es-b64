@@ -12,13 +12,17 @@
 //   dist/esb64-core.esm.mjs       - ESM bundle of the core for Node harnesses
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
-import { join, dirname } from 'node:path';
+import { join, dirname, delimiter } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 var ROOT = dirname(fileURLToPath(import.meta.url));
 var DIST = join(ROOT, 'dist');
 var ENTRY = join(ROOT, 'src', 'index.ts');
-var ESTC = join(ROOT, '..', 'extendscript-toolchain', 'bin', 'estc.mjs');
+var ESTC = process.env.ESTC_ROOT
+  ? join(process.env.ESTC_ROOT, 'bin', 'estc.mjs')
+  : join(ROOT, '..', 'extendscript-toolchain', 'bin', 'estc.mjs');
+// Changed bytes must never be published under the old shared v2 cache name.
+var ACCEL_VERSION = '3';
 
 function findEsbuild() {
   if (process.env.ESBUILD_PATH && existsSync(process.env.ESBUILD_PATH)) return process.env.ESBUILD_PATH;
@@ -81,6 +85,8 @@ var ACCELERATOR = [
   '  if (typeof ESPAK !== "object" || !ESPAK || typeof ESPAK.attach !== "function") return;',
   '  var origAtob = ESB64.atob;',
   '  var origBtoa = ESB64.btoa;',
+  '  var origInstall = ESB64.install;',
+  '  var facade = ESB64;',
   '  var NON_LATIN1_RE = /[^\\x00-\\xff]/;',
   '  var NON_ASCII_RE = /[^\\x01-\\x7f]/;',
   '  function invalidCharacter(msg) {',
@@ -129,6 +135,7 @@ var ACCELERATOR = [
   '            if (typeof e.number === "number" && e.number > 0) return origBtoa(raw);',
   '            throw e;',
   '          }',
+  '          if (typeof out !== "string") return origBtoa(raw);',
   '          return out;',
   '        }',
   '      };',
@@ -139,11 +146,19 @@ var ACCELERATOR = [
   '        ESB64.btoa = impl.btoa;',
   '        ESB64.encodeLatin1 = impl.btoa;',
   '        ESB64.decodeLatin1 = impl.atob;',
+  '        ESB64.encodeUtf8 = function (text) { return impl.btoa(facade.utf8Encode(text)); };',
+  '        ESB64.decodeUtf8 = function (text) { return facade.utf8Decode(impl.atob(text)); };',
   '        var g = null;',
   '        try { if (typeof $ !== "undefined" && $.global) { g = $.global; } } catch (e1) {}',
   '        if (g) {',
-  '          if (g.atob === origAtob) g.atob = impl.atob;',
-  '          if (g.btoa === origBtoa) g.btoa = impl.btoa;',
+  '          if (g.atob === origAtob || g.atob === ESB64.atobLane) g.atob = impl.atob;',
+  '          if (g.btoa === origBtoa || g.btoa === ESB64.btoaLane) g.btoa = impl.btoa;',
+  '          ESB64.install = function (options) {',
+  '            origInstall(options);',
+  '            if (g.atob === facade.atobLane || g.atob === origAtob) g.atob = impl.atob;',
+  '            if (g.btoa === facade.btoaLane || g.btoa === origBtoa) g.btoa = impl.btoa;',
+  '            return facade.capabilities();',
+  '          };',
   '        }',
   '      }',
   '    }',
@@ -180,8 +195,11 @@ async function buildAccel() {
   // accelerator-only bundle: the shared "1" in the espack 1+n model (the
   // ESB64Native DLL unpacks once per system via the JSX lane, then serves
   // every espack bundle; there is no per-bundle payload here).
-  execFileSync(process.execPath, [espackBuild, '--accel', dll, '--accel-version', '2', '--out', accelBundle,
-    '--name', 'esb64', '--quiet'], {
+  var accelDir = process.env.ESB64_ACCEL_DIR || '';
+  var accelArgs = [espackBuild, '--accel', dll, '--accel-version', ACCEL_VERSION, '--out', accelBundle,
+    '--name', 'esb64', '--quiet'];
+  if (accelDir) accelArgs.push('--accel-dir', accelDir);
+  execFileSync(process.execPath, accelArgs, {
     stdio: 'inherit',
     env: Object.assign({}, process.env, {
       ESB64_RUNTIME_PATH: join(DIST, 'vendor-esb64-runtime.js')
@@ -223,10 +241,11 @@ async function buildAccel() {
     cacheDir: '',
     accel: {
       name: 'ESB64Native',
-      version: '2',
+      version: ACCEL_VERSION,
       len: dllBytes.length,
       b64: dllBytes.toString('base64'),
-      fileName: 'ESB64Native_v2.dll'
+      fileName: 'ESB64Native_v' + ACCEL_VERSION + '.dll',
+      dir: accelDir
     },
     payloads: [],
     libraries: [library],
@@ -254,7 +273,7 @@ async function buildAccel() {
 // extracted BEFORE minification and restored after - the conservative
 // config strips comments, and the banner identifies the generated artifact.
 function minifyAccel(accelOut) {
-  var skillDir = join(ROOT, '..', 'agent-skills', 'adobe-extendscript-minification');
+  var skillDir = process.env.ESMIN_ROOT || join(ROOT, '..', 'agent-skills', 'adobe-extendscript-minification');
   var minifyScript = join(skillDir, 'scripts', 'minify-jsx.py');
   var minifyConfig = join(skillDir, 'configs', 'conservative.json');
   if (!existsSync(minifyScript) || !existsSync(minifyConfig)) {
@@ -266,9 +285,30 @@ function minifyAccel(accelOut) {
   var body = m ? accelOut.substring(m[0].length) : accelOut;
   var bodyPath = join(DIST, '.esb64-accel-bundle.body.jsx');
   var minPath = join(DIST, '.esb64-accel-bundle.min.jsx');
+  // ESMIN minifies a function body and extracts it. Its top-level bindings
+  // are consequently treated as locals by the mangler. Preserve the
+  // actual bundle globals: $.evalFile runs in the caller's scope.
+  var localConfig = join(DIST, '.esb64-minify-config.json');
+  var profiles = JSON.parse(readFileSync(minifyConfig, 'utf8'));
+  var profileList = Array.isArray(profiles) ? profiles : [profiles];
+  profileList.forEach(function(profile) {
+    if (profile.mangle && typeof profile.mangle === 'object') {
+      profile.mangle.reserved = (profile.mangle.reserved || []).concat([
+        'ESPACK', 'ESPAK', 'ESB64', '__espakB64',
+        '__ESB64_ENTRY__', '__ESB64_RUNTIME_ENTRY__'
+      ]);
+    }
+  });
+  writeFileSync(localConfig, JSON.stringify(profiles, null, 2));
   writeFileSync(bodyPath, body, 'utf8');
-  execFileSync('python', [minifyScript, '--in', bodyPath, '--config', minifyConfig,
-    '--out', minPath], { stdio: 'inherit' });
+  // The Python minifier starts Node directly, not through a .cmd shim.
+  var minEnv = Object.assign({}, process.env);
+  var pathKey = Object.keys(minEnv).find(function(k) { return k.toLowerCase() === 'path'; }) || 'PATH';
+  var oldPath = minEnv[pathKey] || '';
+  Object.keys(minEnv).forEach(function(k) { if (k.toLowerCase() === 'path') delete minEnv[k]; });
+  minEnv[pathKey] = dirname(process.execPath) + delimiter + oldPath;
+  execFileSync('python', [minifyScript, '--in', bodyPath, '--config', localConfig,
+    '--out', minPath], { stdio: 'inherit', env: minEnv });
   var minBody = readFileSync(minPath, 'utf8');
   var minOut = (banner ? banner + '\n' : '') + minBody;
   var minFinal = join(DIST, 'ESB64.accel.min.jsx');

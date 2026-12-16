@@ -136,16 +136,11 @@ for (var u = 0; u < utf8Vectors.length; u++) {
   if (uv.byteB64 !== undefined) {
     var dec = decodeUtf8(uv.byteB64);
     eq(dec, uv.expect, 'decodeUtf8: ' + uv.name);
-    if (!uv.invalidSeq) {
-      // Valid byte streams: Node's TextDecoder (ICU) matches WHATWG. Malformed
-      // streams diverge (ICU emits one FFFD per bad byte; WHATWG groups
-      // errors), so those expectations are hardcoded, not oracle-differenced.
-      // ignoreBOM: TextDecoder strips a leading U+FEFF by default; the codec
-      // round-trips BOMs byte-exactly instead.
-      var bytes = Buffer.from(uv.byteB64, 'base64');
-      var td = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
-      eq(dec, td, 'decodeUtf8 TextDecoder parity: ' + uv.name);
-    }
+    // Modern TextDecoder implements WHATWG replacement, including malformed
+    // input. Keep BOM as data to match the byte-string codec contract.
+    var bytes = Buffer.from(uv.byteB64, 'base64');
+    var td = new TextDecoder('utf-8', { ignoreBOM: true }).decode(bytes);
+    eq(dec, td, 'decodeUtf8 TextDecoder parity: ' + uv.name);
   }
 }
 

@@ -13,10 +13,11 @@
 // encodeURIComponent escapes non-ASCII to %XX UTF-8 bytes and unescape
 // reverses that, so `unescape(encodeURIComponent(s))` is the UTF-8 byte
 // string - measured 51x faster than the hand-rolled encoder in the live
-// engine (28.6 ms vs 1456 ms on ~450 KB, ExtendScript 4.5.6). The ONLY
-// semantic difference: encodeURIComponent throws URIError on lone surrogates
-// while TextEncoder replaces them with U+FFFD. The fast lane therefore falls
-// back to the hand-rolled encoder on URIError - the semantics never change.
+// engine (28.6 ms vs 1456 ms on ~450 KB, ExtendScript 4.5.6).
+// ExtendScript may truncate on lone surrogates instead of throwing URIError.
+// Validate UTF-16 before encoding and verify the inverse URI operation
+// losslessly before accepting decoded UTF-8. Malformed inputs use the
+// explicit replacement state machine.
 // This is the eval-adjacent stroke the engine grants base64, analogous to
 // ESON's eval-as-grammar-checker: a native kernel does the work, we keep the
 // contract.
@@ -34,10 +35,14 @@
 // ~15-25 us each in this engine), flushed as string chunks at 1024 entries
 // (apply-style number flushing measured ~4x slower at 4096 vs 1024).
 import { BYTE_CHARS } from './tables';
-import { makeBigMemo, bigMemoKey, bigMemoGet, bigMemoSet, BIG_MEMO_MAX_CHARS, BigMemo } from './big-memo';
+import { makeMemo, memoGet, memoSet } from './big-memo';
 
 export function utf8Encode(text: any): string {
   var raw = String(text);
+  if (!NON_ASCII_RE.test(raw)) return raw;
+  // ExtendScript may silently truncate a string at an unpaired surrogate
+  // instead of throwing URIError. Never send malformed UTF-16 to this lane.
+  if (INVALID_SURROGATE_RE.test(raw)) return utf8EncodeHandrolled(raw);
   try {
     if (typeof encodeURIComponent === 'function' && typeof unescape === 'function') {
       return unescape(encodeURIComponent(raw));
@@ -50,7 +55,9 @@ export function utf8Encode(text: any): string {
 
 export function utf8EncodeFast(text: any): string {
   // Caller-warranted lane: throws URIError on lone surrogates, no fallback.
-  return unescape(encodeURIComponent(String(text)));
+  var raw = String(text);
+  if (INVALID_SURROGATE_RE.test(raw)) throw new URIError('Malformed UTF-16');
+  return unescape(encodeURIComponent(raw));
 }
 
 export function utf8EncodeHandrolled(text: any): string {
@@ -127,55 +134,56 @@ export function utf8Decode(bytesText: any): string {
   // skipped entirely on the dominant payload class (JSON/XML/COM envelopes).
   // Semantically exact: bytesNeeded can only become non-zero for b >= 0x80,
   // and the BOM (EF BB BF) is >= 0x80 so it falls through to the decoder.
-  if (!HIGH_BYTE_RE.test(raw)) {
+  if (!NON_ASCII_RE.test(raw)) {
     return raw;
   }
-  if (memoEligible(raw, n) && Object.prototype.hasOwnProperty.call(memoVals, raw)) {
-    var hit: any = memoVals[raw];
+  var hit = memoGet(memo, raw, n, MEMO_MAX_CHARS);
+  if (hit !== undefined) {
     if (hit.err) throw hit.value;
     return hit.value;
-  }
-  var bk = '';
-  if (n > MEMO_MAX_CHARS && n <= BIG_MEMO_MAX_CHARS) {
-    bk = bigMemoKey('u', raw, n);
-    var bhit: any = bigMemoGet(bigMemo, bk, raw);
-    if (bhit !== undefined) {
-      if (bhit.err) throw bhit.value;
-      return bhit.value;
-    }
   }
   var result: string;
   var ok = true;
   var err: Error | null = null;
   try {
-    result = decodeBytes(raw, n);
+    // Native URI composition handles valid UTF-8; malformed input uses
+    // the replacement state machine. Keep BOM as data.
+    if (typeof decodeURIComponent === 'function' && typeof escape === 'function') {
+      try {
+        var decoded = decodeURIComponent(escape(raw));
+        // ExtendScript's URI decoder can silently substitute malformed
+        // sequences instead of throwing. Certify losslessness before use.
+        // Unpaired surrogate code units can never be valid UTF-8 output.
+        if (INVALID_SURROGATE_RE.test(decoded) || unescape(encodeURIComponent(decoded)) !== raw) {
+          result = decodeBytes(raw, n);
+        } else {
+          result = decoded;
+        }
+      } catch (uriError) {
+        result = decodeBytes(raw, n);
+      }
+    } else {
+      result = decodeBytes(raw, n);
+    }
   } catch (e) {
     ok = false;
     err = e as Error;
     result = '';
   }
-  // On error the memo must store the ERROR OBJECT (the hit path re-throws
-  // it); storing the empty result string would turn the re-throw into a
-  // throw of '' - a silent error-type change.
-  if (n > MEMO_MAX_CHARS && n <= BIG_MEMO_MAX_CHARS) {
-    bigMemoSet(bigMemo, bk, raw, ok ? result : (err as Error), !ok);
-  }
-  setMemo(raw, ok ? result : (err as Error), !ok);
+  memoSet(memo, raw, n, MEMO_MAX_CHARS, MEMO_ENTRIES, ok ? result : err, !ok);
   if (!ok) throw err;
   return result;
 }
 
-// Native scan for any byte >= 0x80 (simple char class - safe).
-var HIGH_BYTE_RE = /[\x80-\xff]/;
+// Reject all non-ASCII code units, not just Latin1 high bytes.
+var NON_ASCII_RE = /[^\x00-\x7f]/;
+// No unpaired UTF-16 surrogates. Bounded lookahead/alternation only.
+var INVALID_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 export var MEMO_ENTRIES = 8;
 export var MEMO_MAX_CHARS = 1 << 15;
 
-var memoKeys: string[] = [];
-var memoVals: any = {};
-
-// Big-payload tier: see big-memo.ts (hash-keyed, collision-checked).
-var bigMemo: BigMemo = makeBigMemo();
+var memo = makeMemo();
 
 function decodeBytes(raw: string, n: number): string {
   var out: string[] = [];
@@ -222,11 +230,8 @@ function decodeBytes(raw: string, n: number): string {
       cp = 0;
       lower = 0x80;
       upper = 0xBF;
-      // ASCII bytes and valid start bytes are reprocessed as a new sequence;
-      // stray continuation bytes (0x80-0xBF) are discarded (WHATWG).
-      if (b <= 0x7F || (b >= 0xC2 && b <= 0xDF) || (b >= 0xE0 && b <= 0xEF) || (b >= 0xF0 && b <= 0xF4)) {
-        i--;
-      }
+      // WHATWG restores every offending byte to the input queue.
+      i--;
     } else {
       // NOTE: never mix `<<` with `|`/`&` in one expression - the engine
       // evaluates & and | left-associatively at equal precedence (verified
@@ -261,25 +266,6 @@ function decodeBytes(raw: string, n: number): string {
 }
 
 var FFFD = String.fromCharCode(0xFFFD);
-
-// Memo guards mirror encode/decode lanes: NUL-bearing property keys mis-hit
-// in this engine; long keys (> ~80-90K chars) are pathological.
-function memoEligible(raw: string, n: number): boolean {
-  if (n > MEMO_MAX_CHARS || raw === '__proto__') return false;
-  return raw.indexOf('\u0000') < 0;
-}
-
-function setMemo(raw: string, value: any, isError: boolean): void {
-  if (!memoEligible(raw, raw.length)) return;
-  if (!Object.prototype.hasOwnProperty.call(memoVals, raw)) {
-    memoKeys[memoKeys.length] = raw;
-    if (memoKeys.length > MEMO_ENTRIES) {
-      delete memoVals[memoKeys[0]];
-      memoKeys.shift();
-    }
-  }
-  memoVals[raw] = { err: isError, value: value };
-}
 
 // Code point -> string: BMP via BYTE_CHARS when <= 0xFF, String.fromCharCode
 // otherwise; supplementary plane as a surrogate pair (fromCharCode truncates

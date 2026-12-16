@@ -16,7 +16,7 @@ export interface Utf8Vector {
   noRoundtripExpect?: string; // the normalization result when noRoundtrip
   byteB64?: string;  // for decodeUtf8/utf8Decode tests: base64 of the byte string
   expect?: string;   // expected decoded string
-  invalidSeq?: boolean; // malformed UTF-8; WHATWG expectation hardcoded (Node's ICU-backed TextDecoder diverges on error handling)
+  invalidSeq?: boolean; // malformed UTF-8; WHATWG expectation hardcoded
 }
 
 // RFC 4648 §10 test vectors.
@@ -123,9 +123,9 @@ export function makeUtf8Vectors(): Utf8Vector[] {
     { name: 'decodeTruncated4', byteB64: '8J+Y', expect: '\ufffd', invalidSeq: true },
     { name: 'decodeTruncated3', byteB64: 'w6', expect: '\ufffd', invalidSeq: true },
     { name: 'decodeOverlongC1', byteB64: 'wYE=', expect: '\ufffd\ufffd', invalidSeq: true },
-    { name: 'decodeOverlongE0', byteB64: '4ICA', expect: '\ufffd\ufffd', invalidSeq: true },
-    { name: 'decodeSurrogateEncoded', byteB64: '7aCA', expect: '\ufffd\ufffd', invalidSeq: true },
-    { name: 'decodeOutOfRangeF4', byteB64: '9JCA', expect: '\ufffd\ufffd', invalidSeq: true },
+    { name: 'decodeOverlongE0', byteB64: '4ICA', expect: '\ufffd\ufffd\ufffd', invalidSeq: true },
+    { name: 'decodeSurrogateEncoded', byteB64: '7aCA', expect: '\ufffd\ufffd\ufffd', invalidSeq: true },
+    { name: 'decodeOutOfRangeF4', byteB64: '9JCA', expect: '\ufffd\ufffd\ufffd', invalidSeq: true },
     { name: 'decodeBadContinuation', byteB64: 'w5Av', expect: '\u00d0/', invalidSeq: true },
     { name: 'decodeStrayContinuation', byteB64: 'gA==', expect: '\ufffd', invalidSeq: true },
     { name: 'decodeNul', byteB64: 'AAA=', expect: '\u0000\u0000' },
@@ -137,14 +137,14 @@ export function makeUtf8Vectors(): Utf8Vector[] {
     { name: 'astralMax', input: '\udbff\udfff', b64: '9I+/vw==' },
     { name: 'decodeMaxCodepoint', byteB64: '9I+/vw==', expect: '\udbff\udfff', invalidSeq: false },
     // WHATWG systematic malformed-sequence table (expectations per the
-    // encoding spec; Node's ICU-backed TextDecoder diverges, hence hardcoded)
+    // encoding spec; explicit independent expectations)
     { name: 'decOverlongNul', byteB64: 'wIA=', expect: '\ufffd\ufffd', invalidSeq: true },                  // C0 80
-    { name: 'decOverlong4byte', byteB64: '8ICAgA==', expect: '\ufffd\ufffd\ufffd', invalidSeq: true },     // F0 80 80 80
-    { name: 'decE0LowerBound', byteB64: '4J+/', expect: '\ufffd\ufffd', invalidSeq: true },                // E0 9F BF (9F < A0)
-    { name: 'decEDUpperBound', byteB64: '7b+/', expect: '\ufffd\ufffd', invalidSeq: true },                // ED BF BF (BF > 9F)
+    { name: 'decOverlong4byte', byteB64: '8ICAgA==', expect: '\ufffd\ufffd\ufffd\ufffd', invalidSeq: true },     // F0 80 80 80
+    { name: 'decE0LowerBound', byteB64: '4J+/', expect: '\ufffd\ufffd\ufffd', invalidSeq: true },                // E0 9F BF (9F < A0)
+    { name: 'decEDUpperBound', byteB64: '7b+/', expect: '\ufffd\ufffd\ufffd', invalidSeq: true },                // ED BF BF (BF > 9F)
     { name: 'decF5Start', byteB64: '9YCAgA==', expect: '\ufffd\ufffd\ufffd\ufffd', invalidSeq: true },     // F5 80 80 80
     { name: 'decFFStart', byteB64: '//4=', expect: '\ufffd\ufffd', invalidSeq: true },                     // FF FE
-    { name: 'decTruncated4', byteB64: '8ICA', expect: '\ufffd\ufffd', invalidSeq: true },                  // F0 80 80 (truncated 4-byte)
+    { name: 'decTruncated4', byteB64: '8ICA', expect: '\ufffd\ufffd\ufffd', invalidSeq: true },                  // F0 80 80 (truncated 4-byte)
     // (padding-run vectors live in makeAtobVectors - they are atob inputs)
   ];
 }

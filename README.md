@@ -149,8 +149,8 @@ The codecs are **byte-identical to the browser/Node native implementations by co
 - **Drop-in `atob`/`btoa`**: standard semantics, `InvalidCharacterError`-named errors. Installs the globals only when absent (true polyfill semantics — unlike ESON, which *replaces* the native JSON because the native one is permissive; a native base64, where it exists, is already spec-correct).
 - **WHATWG forgiving-base64 `atob`**: strips ASCII whitespace, tolerates missing padding, rejects `length % 4 == 1` and non-alphabet characters. Matches the WPT `base64.json` corpus (80/80 vectors) that Chrome/Firefox/Safari test against.
 - **Extended UTF-8 lanes** (`encodeUtf8` / `decodeUtf8`): round-trip any Unicode string through base64. WHATWG TextEncoder/Decoder semantics — lone surrogates become U+FFFD, malformed byte sequences become U+FFFD.
-- **Fast UTF-8 encode via the engine's native escaping functions** (`unescape(encodeURIComponent(s))`), measured ~50× faster than the hand-rolled encoder on 450 KB in the live engine (28.6 ms vs 1456 ms). Falls back to the hand-rolled encoder on lone surrogates (where `encodeURIComponent` throws `URIError`), so the contract never changes.
-- **Memoized, two-tier**: an 8-entry repeat cache (≤32 KiB inputs) keyed by the exact input skips the codec entirely on repeat payloads, plus a **big-payload tier** (≤2 MiB inputs, 2 entries) keyed by a short sample-hash with a full-string collision check (~1 µs on 1 MB — native memcmp). Big-memo hits measured ~1 ms for 1 MB (vs 1.51 s cold, ~1500×). NUL-bearing and `__proto__` inputs skip the small tier but are handled by the hash tier (its key is the hash, not the input).
+- **Fast UTF-8 lanes**: ASCII identity, native URI conversion on valid UTF-16, and guarded native URI decoding. ExtendScript can silently truncate/substitute malformed Unicode; surrogate validation and lossless round-trip checking protect the WHATWG replacement semantics.
+- **Memoized, two-tier**: the ES3 lanes use exact string equality with bounded MRU promotion (8 entries ≤32 KiB, 2 entries ≤2 MiB). No long property keys or sampled hashes; NUL-bearing and `__proto__` inputs are safe. Clearing the Base64 memo clears both tiers.
 - **Strict-charset, engine-safe**: every string scan is `charCodeAt`-based (the engine's `charAt` returns `""` for U+0000); output is built with arrays + `join` (loop concatenation is quadratic in this engine); no mixed bitwise `|`/`&` chains (the engine mis-compiles them — see below).
 - **No runtime dependencies**: the production bundle is one file (facade + codec), ~18 KB.
 - **Two builds**: full (`ESB64.jsx` — all lanes, capabilities, install, benchmark) and runtime (`vendor-esb64-runtime.js` — `atob`/`btoa` only, 10.1 KB) for per-eval injection.
@@ -388,11 +388,11 @@ ESB64's test harness (Node) differential-fuzzes against the **native V8 `atob`/`
 |---|---|
 | UTF-8 encode fuzz vs Node `Buffer.from(x, 'utf8').toString('base64')` (20,000+ iters) | **0 divergences** |
 | UTF-8 decode fuzz vs Node `TextDecoder` on *valid* byte streams (20,000+ iters) | **0 divergences** |
-| Malformed-sequence expectations (overlong, out-of-range, stray continuation, truncated) | hardcoded per WHATWG (Node's ICU-backed `TextDecoder` diverges from WHATWG error grouping on malformed sequences — see below) |
+| Malformed-sequence expectations (overlong, out-of-range, stray continuation, truncated) | independent WHATWG `TextDecoder` oracle plus explicit vectors and exhaustive two-byte differential checks |
 
-### Known divergence: Node TextDecoder on malformed UTF-8
+### Malformed UTF-8
 
-Node's `TextDecoder` is ICU-backed; ICU emits one U+FFFD per *bad byte*. The WHATWG algorithm groups some errors (e.g. `E0 80 80` → one U+FFFD for the bad start, one for the stray continuation = two U+FFFDs; ICU emits three). Browsers (V8) implement WHATWG exactly. ESB64 follows the spec, so its malformed-sequence expectations are hardcoded rather than oracle-differenced against Node.
+WHATWG restores an offending continuation byte to the input queue after a failed sequence. For example, `E0 80 80` yields three U+FFFD characters. The live ExtendScript URI decoder is not a reliable replacement oracle: accept its result only after exact round-trip validation and rejection of unpaired surrogates. The deterministic state machine handles invalid sequences.
 
 ---
 

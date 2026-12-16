@@ -94,7 +94,8 @@ if ($clang -and $lld -and (Test-Path $clang) -and (Test-Path $lld)) {
     $built = $true
 } elseif (Get-Command cl -ErrorAction SilentlyContinue) {
     Write-Output "ESB64Native build: MSVC fallback (freestanding, /nodefaultlib)"
-    & cl /nologo /O2 /GS- /I"$esabiInclude" /c "$src" /Fo:"$obj"
+    # /O2 implies /Oi; this DLL defines its own freestanding libc functions.
+    & cl /nologo /O2 /Oi- /GS- /I"$esabiInclude" /c "$src" /Fo:"$obj"
     if ($LASTEXITCODE -ne 0) { throw "cl failed with exit $LASTEXITCODE" }
     & link /dll /nodefaultlib /entry:DllMain /subsystem:windows /machine:x64 `
         /Brepro /out:"$out" "$obj" @libPaths kernel32.lib

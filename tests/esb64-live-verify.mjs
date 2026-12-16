@@ -132,14 +132,14 @@ var decErr = [
   ['8J+Y', 'fffd'],                  // F0 9F 98 truncated 4-byte
   ['w6', 'fffd'],                    // C3 truncated 2-byte
   ['wYE=', 'fffdfffd'],              // C1 81 overlong start
-  ['4ICA', 'fffdfffd'],              // E0 80 80 overlong
-  ['7aCA', 'fffdfffd'],              // ED A0 80 surrogate-encoded
-  ['9JCA', 'fffdfffd'],              // F4 90 80 out of range
+  ['4ICA', 'fffdfffdfffd'],              // E0 80 80 overlong
+  ['7aCA', 'fffdfffdfffd'],              // ED A0 80 surrogate-encoded
+  ['9JCA', 'fffdfffdfffd'],              // F4 90 80 out of range
   ['gA==', 'fffd'],                  // 80 stray continuation
   ['w5Av', 'd02f']                   // C3 90 D0 valid, 2F invalid continuation
 ];
 for (var d = 0; d < decErr.length; d++) {
-  var decodeExpect2 = core.decodeUtf8(decErr[d][0]);
+  var decodeExpect2 = new TextDecoder('utf-8', { ignoreBOM: true }).decode(Buffer.from(decErr[d][0], 'base64'));
   vectors.push({ label: 'decodeUtf8-invalid ' + decErr[d][0], kind: 'decodeUtf8', in: decErr[d][0], expect: hex(decodeExpect2) });
 }
 

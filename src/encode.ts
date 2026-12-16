@@ -20,24 +20,15 @@
 // call amortizes over less work per call at matching unroll widths); keep
 // A[]+concat and do not swap it without re-measuring.
 import { ALPHA_CHARS } from './tables';
-import { makeBigMemo, bigMemoKey, bigMemoGet, bigMemoSet, BIG_MEMO_MAX_CHARS, BigMemo } from './big-memo';
+import { makeMemo, memoGet, memoSet, memoClear } from './big-memo';
 
 export var MEMO_ENTRIES = 8;
-// Memo inputs capped at 32 KiB. Larger payloads skip the memo: object
-// property keys longer than ~80-90K chars are PATHOLOGICAL in this engine
-// (verified live 2026-08-06: a plain `o[100000-char-key] = 1` never
-// returns, while 80K-char keys cost 37 us). The memo is for repeat small
-// payloads (COM envelopes); big payloads must not touch it.
+// Small tier: eight entries up to 32 KiB; large tier: two up to 2 MiB.
 export var MEMO_MAX_CHARS = 1 << 15;
 // buf flush threshold for encodeLoop - see the PERFORMANCE note above.
 var FLUSH_AT = 128;
 
-var memoKeys: string[] = [];
-var memoVals: any = {};
-
-// Big-payload tier: inputs above the small memo cap are keyed by a short
-// sample-hash (safe key) with a full-string collision check (~1 us on 1 MB).
-var bigMemo: BigMemo = makeBigMemo();
+var memo = makeMemo();
 
 // Single-char lookup for the base64 alphabet: A[i] -> 1-char string.
 var A: string[] = buildAlphaTable();
@@ -57,8 +48,7 @@ function buildAlphaTable(): string[] {
 var NON_LATIN1_RE = /[^\x00-\xff]/;
 
 export function btoaClearMemo(): void {
-  memoKeys = [];
-  memoVals = {};
+  memoClear(memo);
 }
 
 export function invalidCharacter(msg: string): Error {
@@ -75,19 +65,10 @@ export function btoaLane(text: any): string {
   var raw = String(text);
   var n = raw.length;
   if (n === 0) return '';
-  if (memoEligible(raw, n) && Object.prototype.hasOwnProperty.call(memoVals, raw)) {
-    var hit: any = memoVals[raw];
+  var hit = memoGet(memo, raw, n, MEMO_MAX_CHARS);
+  if (hit !== undefined) {
     if (hit.err) throw hit.value;
     return hit.value;
-  }
-  var bk = '';
-  if (n > MEMO_MAX_CHARS && n <= BIG_MEMO_MAX_CHARS) {
-    bk = bigMemoKey('e', raw, n);
-    var bhit: any = bigMemoGet(bigMemo, bk, raw);
-    if (bhit !== undefined) {
-      if (bhit.err) throw bhit.value;
-      return bhit.value;
-    }
   }
   var result: string;
   var ok = true;
@@ -102,13 +83,7 @@ export function btoaLane(text: any): string {
     err = e as Error;
     result = '';
   }
-  // On error the memo must store the ERROR OBJECT (the hit path re-throws
-  // it); storing the empty result string would turn the re-throw into a
-  // throw of '' - a silent error-type change.
-  if (n > MEMO_MAX_CHARS && n <= BIG_MEMO_MAX_CHARS) {
-    bigMemoSet(bigMemo, bk, raw, ok ? result : (err as Error), !ok);
-  }
-  setMemo(raw, n, ok ? result : (err as Error), !ok);
+  memoSet(memo, raw, n, MEMO_MAX_CHARS, MEMO_ENTRIES, ok ? result : err, !ok);
   if (!ok) throw err;
   return result;
 }
@@ -214,26 +189,4 @@ function encodeLoop(raw: string, n: number): string {
 
 function failLatin1(): never {
   throw invalidCharacter('btoa: the string to be encoded contains characters outside of the Latin1 range');
-}
-
-// MEMO ELIGIBILITY. Object property keys containing U+0000 are unsafe in
-// this engine: property lookups and hasOwnProperty compare only up to the
-// NUL (verified live 2026-08-06 - o['\u0000abc'] then o['\u0000xyz'] returns
-// the first value, and the same holds mid-string), so a NUL-bearing key
-// could mis-hit or clobber another key. Skip the memo for such inputs.
-function memoEligible(raw: string, n: number): boolean {
-  if (n > MEMO_MAX_CHARS || raw === '__proto__') return false;
-  return raw.indexOf('\u0000') < 0;
-}
-
-function setMemo(raw: string, n: number, value: any, isError: boolean): void {
-  if (!memoEligible(raw, n)) return;
-  if (!Object.prototype.hasOwnProperty.call(memoVals, raw)) {
-    memoKeys[memoKeys.length] = raw;
-    if (memoKeys.length > MEMO_ENTRIES) {
-      delete memoVals[memoKeys[0]];
-      memoKeys.shift();
-    }
-  }
-  memoVals[raw] = { err: isError, value: value };
 }

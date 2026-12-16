@@ -16,10 +16,8 @@
 //                       only, unless forceReplace)
 //   benchmark()         in-module quick benchmark (hires timer when present)
 //
-// Both atob and btoa memoize repeat payloads in an 8-entry LRU (string
-// results are immutable, so memo hits are safe to share - unlike ESON's parse
-// memo which returns shared object references). Payloads > 128 KiB skip the
-// memo to bound memory.
+// Bounded MRU memo: eight small entries (32 KiB) and two large (2 MiB).
+// Direct equality avoids ExtendScript property-key and sampled-hash costs.
 import { B64Capabilities, BenchItem, InstallOptions } from './types';
 import { btoaLane, btoaClearMemo } from './encode';
 import { atobLane, atobClearMemo } from './decode';
@@ -81,31 +79,29 @@ export function install(options?: InstallOptions): B64Capabilities {
 
 // ---- quick in-module benchmark -------------------------------------------------
 
-function nowUs(): number {
-  if (typeof performance !== 'undefined' && typeof performance.now === 'function') {
-    return performance.now() * 1000;
-  }
-  if (typeof $ !== 'undefined' && $.hiresTimer) {
-    return $.hiresTimer;
-  }
-  return Date.now() * 1000;
-}
-
 function timeLane(fn: () => void, iterations: number): number[] {
   var samples: number[] = [];
   var i: number;
-  var t0: number;
-  var t1: number;
   var d: number;
+  var t0: number;
+  var usePerf = typeof performance !== 'undefined' && typeof performance.now === 'function';
+  var useHires = !usePerf && typeof $ !== 'undefined';
   for (i = 0; i < iterations; i++) {
-    t0 = nowUs();
-    fn();
-    t1 = nowUs();
-    d = t1 - t0;
-    // Reject wrap-corrupted samples: $.hiresTimer is a signed 32-bit
-    // microsecond counter that wraps every ~35.8 min and produces garbage
-    // on the first read after a fresh eval (d < 0 || d > 10s).
-    if (d > 0 && d < 10000000) samples[samples.length] = d;
+    if (usePerf) {
+      t0 = performance.now();
+      fn();
+      d = (performance.now() - t0) * 1000;
+    } else if (useHires) {
+      // hiresTimer is elapsed microseconds since last read, not a timestamp.
+      t0 = $.hiresTimer;
+      fn();
+      d = $.hiresTimer;
+    } else {
+      t0 = new Date().getTime();
+      fn();
+      d = (new Date().getTime() - t0) * 1000;
+    }
+    if (d >= 0 && d < 10000000) samples[samples.length] = d;
   }
   return samples;
 }
