@@ -11,55 +11,38 @@
 //                                   no footer - not standalone-loadable)
 //   dist/esb64-core.esm.mjs       - ESM bundle of the core for Node harnesses
 import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
-import { join, dirname, delimiter } from 'node:path';
+import { mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { buildSync } from 'esbuild';
+import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import {resolveTools,runEstc,compositionApis,resolveNative,nativeReceipt,validateClosure,resolvePython,minifierEnv,sha256} from './tooling/toolchain.mjs';
 
 var ROOT = dirname(fileURLToPath(import.meta.url));
 var DIST = join(ROOT, 'dist');
 var ENTRY = join(ROOT, 'src', 'index.ts');
-var ESTC = process.env.ESTC_ROOT
-  ? join(process.env.ESTC_ROOT, 'bin', 'estc.mjs')
-  : join(ROOT, '..', 'extendscript-toolchain', 'bin', 'estc.mjs');
-// Changed bytes must never be published under the old shared v2 cache name.
-var ACCEL_VERSION = '3';
-
-function findEsbuild() {
-  if (process.env.ESBUILD_PATH && existsSync(process.env.ESBUILD_PATH)) return process.env.ESBUILD_PATH;
-  var direct = join(ROOT, 'node_modules', 'esbuild', 'bin', 'esbuild');
-  if (existsSync(direct)) return direct;
-  var cacheDirs = [
-    join(process.env.LOCALAPPDATA || '', 'npm-cache', '_npx'),
-    join(process.env.USERPROFILE || '', 'AppData', 'Local', 'npm-cache', '_npx')
-  ];
-  for (var i = 0; i < cacheDirs.length; i++) {
-    try {
-      var entries = readdirSync(cacheDirs[i]);
-      for (var j = 0; j < entries.length; j++) {
-        var p = join(cacheDirs[i], entries[j], 'node_modules', 'esbuild', 'bin', 'esbuild');
-        if (existsSync(p)) return p;
-      }
-    } catch (ignore) {}
-  }
-  return 'npx esbuild';
+var WANT_ACCEL=process.argv.includes('--accel');
+var RELEASED_NATIVE=process.argv.includes('--released-native');
+if(RELEASED_NATIVE&&!WANT_ACCEL)throw Error('--released-native requires --accel');
+var tools=resolveTools({composition:WANT_ACCEL});
+var apis,native,python;
+if(WANT_ACCEL){
+  if(Object.hasOwn(process.env,'ESB64_RUNTIME_PATH')||Object.hasOwn(process.env,'ESB64_ACCEL_PATH'))throw Error('ESB64: owner build requires its own generated runtime and selected native input lane');
+  apis=await compositionApis(tools);
+  native=await resolveNative({released:RELEASED_NATIVE,validateManifest:apis.buildApi.validateManifest});
+  python=resolvePython();
+  console.log('[esb64-build] native '+native.source+' sha256:'+native.sha256);
 }
 
 function esmBuild(entry, outfile) {
-  execFileSync(process.execPath, [
-    findEsbuild(), entry, '--bundle', '--outfile=' + outfile,
-    '--format=esm', '--platform=node', '--target=es2019',
-    '--log-level=warning'
-  ], { stdio: 'inherit' });
+  buildSync({entryPoints:[entry],outfile,bundle:true,format:'esm',platform:'node',target:'es2019',logLevel:'warning'});
 }
 
 function estcBuild(config) {
-  execFileSync(process.execPath, [ESTC, 'build', '--config', config], {
-    cwd: ROOT,
-    stdio: 'inherit'
-  });
+  runEstc(['build','--config',config],{tools});
 }
 
 mkdirSync(DIST, { recursive: true });
+rmSync(join(DIST,'ESB64.build-inputs.json'),{force:true});
 
 // 1. ESM core bundle (Node harnesses import this).
 esmBuild(ENTRY, join(DIST, 'esb64-core.esm.mjs'));
@@ -70,11 +53,11 @@ var jsx = join(DIST, 'ESB64.jsx');
 estcBuild('./extendscript.estc.config.mjs');
 
 // 2b. Accelerated self-extracting single-file bundle (ESB64.accel.jsx).
-// Requires: native/bin/ESB64Native.dll (npm run native-build) + the sibling
-// espack repo (../espack). Composition: espack bundle (defines ESPAK with the
+// Requires the selected native input lane and installed ESPACK.
+// Composition: espack bundle (defines ESPAK with the
 // inlined atob lane + the embedded DLL) + this facade (defines ESB64) + the
 // accelerator adapter (ESPAK.attach: ES3-first, native swap on success).
-// Skips silently when the inputs are absent so the base build keeps working.
+// Explicit accelerator builds fail when any required input is absent.
 var ACCELERATOR = [
   '',
   '(function () {',
@@ -87,6 +70,7 @@ var ACCELERATOR = [
   '  var origBtoa = ESB64.btoa;',
   '  var origInstall = ESB64.install;',
   '  var facade = ESB64;',
+  '  var SURROGATE_RE = /[\\uD800-\\uDFFF]/;',
   '  var NON_LATIN1_RE = /[^\\x00-\\xff]/;',
   '  var NON_ASCII_RE = /[^\\x01-\\x7f]/;',
   '  function invalidCharacter(msg) {',
@@ -146,8 +130,25 @@ var ACCELERATOR = [
   '        ESB64.btoa = impl.btoa;',
   '        ESB64.encodeLatin1 = impl.btoa;',
   '        ESB64.decodeLatin1 = impl.atob;',
-  '        ESB64.encodeUtf8 = function (text) { return impl.btoa(facade.utf8Encode(text)); };',
-  '        ESB64.decodeUtf8 = function (text) { return facade.utf8Decode(impl.atob(text)); };',
+  '        ESB64.encodeUtf8 = function (text) {',
+  '          var raw = String(text), out;',
+  '          if (typeof lib.b64encodeUtf8 === "function" && raw.indexOf("\\0") < 0 && !SURROGATE_RE.test(raw)) {',
+  '            try { out = lib.b64encodeUtf8(raw); } catch (e) { if (!(typeof e.number === "number" && e.number > 0)) throw e; }',
+  '            if (typeof out === "string") return out;',
+  '          }',
+  '          return impl.btoa(facade.utf8Encode(raw));',
+  '        };',
+  '        ESB64.decodeUtf8 = function (text) {',
+  '          var raw = String(text), out;',
+  '          if (typeof lib.b64decodeUtf8 === "function" && !NON_ASCII_RE.test(raw)) {',
+  '            try { out = lib.b64decodeUtf8(raw); } catch (e) {',
+  '              if (e.number === 10001) throw invalidCharacter("atob: the string to be decoded is not correctly encoded");',
+  '              if (!(typeof e.number === "number" && e.number > 0)) throw e;',
+  '            }',
+  '            if (typeof out === "string") return out;',
+  '          }',
+  '          return facade.utf8Decode(impl.atob(raw));',
+  '        };',
   '        var g = null;',
   '        try { if (typeof $ !== "undefined" && $.global) { g = $.global; } } catch (e1) {}',
   '        if (g) {',
@@ -173,39 +174,15 @@ var ACCELERATOR = [
 
 function gitHead() {
   try {
-    return execFileSync('git', ['rev-parse', 'HEAD'], { cwd: ROOT, encoding: 'utf8' }).trim();
-  } catch (ignore) {
-    return '';
-  }
+    const git=(...args)=>execFileSync('git',args,{cwd:ROOT,encoding:'utf8'}).trim();
+    const norm=p=>{const n=p.replace(/\\/g,'/').replace(/\/$/,'');return process.platform==='win32'?n.toLowerCase():n;};
+    if(norm(git('rev-parse','--show-toplevel'))!==norm(ROOT)||git('status','--porcelain','--untracked-files=normal'))return undefined;
+    const head=git('rev-parse','HEAD');return /^[a-f0-9]{40}$/.test(head)?head:undefined;
+  } catch (ignore) {return undefined;}
 }
 
 async function buildAccel() {
-  var espackDir = join(ROOT, '..', 'espack');
-  var espackBuild = join(espackDir, 'espack-build.mjs');
-  var dll = join(ROOT, 'native', 'bin', 'ESB64Native.dll');
-  if (!existsSync(espackBuild)) {
-    console.log('[esb64-build] accel skipped: espack repo not found at ' + espackDir);
-    return;
-  }
-  if (!existsSync(dll)) {
-    console.log('[esb64-build] accel skipped: ' + dll + ' missing (run npm run native-build)');
-    return;
-  }
-  var accelBundle = join(DIST, '.esb64-accel-bundle.jsx');
-  // accelerator-only bundle: the shared "1" in the espack 1+n model (the
-  // ESB64Native DLL unpacks once per system via the JSX lane, then serves
-  // every espack bundle; there is no per-bundle payload here).
-  var accelDir = process.env.ESB64_ACCEL_DIR || '';
-  var accelArgs = [espackBuild, '--accel', dll, '--accel-version', ACCEL_VERSION, '--out', accelBundle,
-    '--name', 'esb64', '--quiet'];
-  if (accelDir) accelArgs.push('--accel-dir', accelDir);
-  execFileSync(process.execPath, accelArgs, {
-    stdio: 'inherit',
-    env: Object.assign({}, process.env, {
-      ESB64_RUNTIME_PATH: join(DIST, 'vendor-esb64-runtime.js')
-    })
-  });
-  var bundleText = readFileSync(accelBundle, 'utf8');
+  const runtimePath=join(DIST,'vendor-esb64-runtime.js');
   var facadeText = readFileSync(join(DIST, 'ESB64.jsx'), 'utf8');
   // Lane C (merge architecture): emit the manifest sidecar (pinned schema
   // contract/manifest-schema-v1) + the loader-free facade artifact for the
@@ -215,9 +192,13 @@ async function buildAccel() {
     '// ESB64.facade.jsx - loader-free facade + espack adapter (composer appends to a merged bundle; requires ESPAK on $.global)\n';
   writeFileSync(join(DIST, 'ESB64.facade.jsx'), facadeOut);
   var packageInfo = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8'));
-  var espackBuildApi = await import(new URL('../espack/espack-build.mjs', import.meta.url).href);
-  var espackLibraries = await import(new URL('../espack/espack-libraries.mjs', import.meta.url).href);
-  var dllBytes = readFileSync(dll);
+  var {buildApi:espackBuildApi,libraries:espackLibraries}=apis;
+  var dllBytes=native.bytes;
+  var accelVersion=native.source==='locked-release'?'2':'3';
+  var accel={name:'ESB64Native',version:accelVersion,len:dllBytes.length,b64:dllBytes.toString('base64'),fileName:'ESB64Native_v'+accelVersion+'.dll',dir:''};
+  // One selected byte snapshot feeds both rendered loader and manifest.
+  // The owner-generated runtime is explicit, never ESPACK's bootstrap.
+  var bundleText=espackBuildApi.renderBundle({bundleName:'esb64',cacheDir:'',payloads:[],accel,runtimePath,deferB64:false});
   var library = espackLibraries.libraryFromFile({
     id: 'esb64',
     version: packageInfo.version,
@@ -239,14 +220,7 @@ async function buildAccel() {
   var accelManifest = espackBuildApi.makeManifest({
     bundleName: 'esb64',
     cacheDir: '',
-    accel: {
-      name: 'ESB64Native',
-      version: ACCEL_VERSION,
-      len: dllBytes.length,
-      b64: dllBytes.toString('base64'),
-      fileName: 'ESB64Native_v' + ACCEL_VERSION + '.dll',
-      dir: accelDir
-    },
+    accel: accel,
     payloads: [],
     libraries: [library],
     entries: [{ id: 'esb64', range: '=' + packageInfo.version }],
@@ -258,6 +232,7 @@ async function buildAccel() {
       accel: 'ESB64Native'
     }]
   });
+  validateClosure(accelManifest,espackBuildApi.validateManifest,{libraryVersion:packageInfo.version,accelVersion});
   writeFileSync(join(DIST, 'ESB64.manifest.json'), JSON.stringify(accelManifest, null, 2) + '\n');
   var accelOut = bundleText + '\n' + facadeText + '\n' + ACCELERATOR +
     '// ESB64.accel.jsx - self-extracting single-file bundle (espack 1+n + ESB64 + accelerator)\n';
@@ -265,6 +240,12 @@ async function buildAccel() {
   console.log('[esb64-build] wrote ' + join(DIST, 'ESB64.accel.jsx') + ' (' + accelOut.length + ' bytes)' +
     ' + ESB64.manifest.json + ESB64.facade.jsx');
   minifyAccel(accelOut);
+  for(const name of ['ESB64.jsx','vendor-esb64.js','ESB64-runtime.jsx','vendor-esb64-runtime.js','ESB64.facade.jsx','ESB64.accel.jsx','ESB64.accel.min.jsx'])runEstc(['check','dist/'+name,'--no-target'],{tools});
+  const artifacts=['ESB64.jsx','vendor-esb64.js','ESB64-runtime.jsx','vendor-esb64-runtime.js','ESB64.facade.jsx','ESB64.accel.jsx','ESB64.accel.min.jsx','ESB64.manifest.json','esb64-core.esm.mjs'].sort().map(name=>{
+    const bytes=readFileSync(join(DIST,name));return {name,bytes:bytes.length,sha256:sha256(bytes)};
+  });
+  writeFileSync(join(DIST,'ESB64.build-inputs.json'),JSON.stringify({schemaVersion:1,qualification:'static-only',
+    native:nativeReceipt(native),tools:{estc:tools.estc.version,espack:tools.espack.version,esmin:tools.esmin.version},artifacts},null,2)+'\n');
 }
 
 // Minify the accelerated bundle via the adobe-extendscript-minification
@@ -273,43 +254,25 @@ async function buildAccel() {
 // extracted BEFORE minification and restored after - the conservative
 // config strips comments, and the banner identifies the generated artifact.
 function minifyAccel(accelOut) {
-  var skillDir = process.env.ESMIN_ROOT || join(ROOT, '..', 'agent-skills', 'adobe-extendscript-minification');
-  var minifyScript = join(skillDir, 'scripts', 'minify-jsx.py');
-  var minifyConfig = join(skillDir, 'configs', 'conservative.json');
-  if (!existsSync(minifyScript) || !existsSync(minifyConfig)) {
-    console.log('[esb64-build] accel minify skipped: minification skill not found at ' + skillDir);
-    return;
-  }
+  var minifyScript=join(tools.esmin.root,'scripts','minify-jsx.py');
+  var minifyConfig=join(tools.esmin.root,'configs','conservative.json');
   var m = accelOut.match(/^\/\*[\s\S]*?\*\//);
   var banner = m ? m[0] : '';
   var body = m ? accelOut.substring(m[0].length) : accelOut;
   var bodyPath = join(DIST, '.esb64-accel-bundle.body.jsx');
   var minPath = join(DIST, '.esb64-accel-bundle.min.jsx');
-  // ESMIN minifies a function body and extracts it. Its top-level bindings
-  // are consequently treated as locals by the mangler. Preserve the
-  // actual bundle globals: $.evalFile runs in the caller's scope.
-  var localConfig = join(DIST, '.esb64-minify-config.json');
-  var profiles = JSON.parse(readFileSync(minifyConfig, 'utf8'));
-  var profileList = Array.isArray(profiles) ? profiles : [profiles];
-  profileList.forEach(function(profile) {
-    if (profile.mangle && typeof profile.mangle === 'object') {
-      profile.mangle.reserved = (profile.mangle.reserved || []).concat([
-        'ESPACK', 'ESPAK', 'ESB64', '__espakB64',
-        '__ESB64_ENTRY__', '__ESB64_RUNTIME_ENTRY__'
-      ]);
-    }
+  var localConfig=join(DIST,'.esb64-minify-config.json');
+  var profiles=JSON.parse(readFileSync(minifyConfig,'utf8'));
+  (Array.isArray(profiles)?profiles:[profiles]).forEach(function(profile){
+    if(profile.mangle && typeof profile.mangle==='object')profile.mangle.reserved=(profile.mangle.reserved||[]).concat(['ESPACK','ESPAK','ESB64','__espakB64','__ESB64_ENTRY__','__ESB64_RUNTIME_ENTRY__']);
   });
-  writeFileSync(localConfig, JSON.stringify(profiles, null, 2));
+  writeFileSync(localConfig,JSON.stringify(profiles));
   writeFileSync(bodyPath, body, 'utf8');
-  // The Python minifier starts Node directly, not through a .cmd shim.
-  var minEnv = Object.assign({}, process.env);
-  var pathKey = Object.keys(minEnv).find(function(k) { return k.toLowerCase() === 'path'; }) || 'PATH';
-  var oldPath = minEnv[pathKey] || '';
-  Object.keys(minEnv).forEach(function(k) { if (k.toLowerCase() === 'path') delete minEnv[k]; });
-  minEnv[pathKey] = dirname(process.execPath) + delimiter + oldPath;
-  execFileSync('python', [minifyScript, '--in', bodyPath, '--config', localConfig,
-    '--out', minPath], { stdio: 'inherit', env: minEnv });
-  var minBody = readFileSync(minPath, 'utf8');
+  var minBody;
+  try{
+    execFileSync(python.command,[...python.prefix,minifyScript,'--in',bodyPath,'--config',localConfig,'--out',minPath],{cwd:ROOT,stdio:'inherit',env:minifierEnv(),timeout:300000});
+    minBody=readFileSync(minPath,'utf8');
+  }finally{rmSync(bodyPath,{force:true});rmSync(minPath,{force:true});rmSync(localConfig,{force:true});}
   var minOut = (banner ? banner + '\n' : '') + minBody;
   var minFinal = join(DIST, 'ESB64.accel.min.jsx');
   writeFileSync(minFinal, minOut, 'utf8');
@@ -324,7 +287,7 @@ estcBuild('./extendscript.runtime.estc.config.mjs');
 estcBuild('./extendscript.runtime-vendor.estc.config.mjs');
 
 // 5. Accelerated self-extracting bundle (when the DLL + espack exist).
-if (process.argv.includes('--accel')) {
+if (WANT_ACCEL) {
   await buildAccel();
 }
 

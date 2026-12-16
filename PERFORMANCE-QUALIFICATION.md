@@ -55,6 +55,75 @@ Harnesses: tests/native-pipeline.py and tests/qualification-live.mjs. Set ESTC_R
 
 Raw evidence on this workstation: ../evidence/esb64-{encoder-windows,transport-windows,whitespace-windows,final-abi,final-vs-prior}.json; dist/*.qualification.txt.
 
-## Release limits
+## Historical candidate limits (superseded by the v1.4.0 qualification below)
 
 This is a qualified local candidate, not a release. The complete repository release gate and migration of the separate maturity tooling changes remain outstanding. ESPACK shared discovery currently expects v2; a coordinated cache-version rollout must precede distribution of v3. Tests used a dedicated cache and did not replace the production DLL. C-string native ABI cannot represent embedded NUL directly; existing fallback/file route remains. Fused register-resident pipeline and final integrated sanitizer coverage remain future work. Include the native third-party notice in binary distributions.
+
+## v1.4.0 release qualification
+
+The build now pins ESTC 0.2.0, ESMIN 1.0.0 and ESPACK 0.5.0 with
+compatibility commit `a7c16163fe1b0bb717356df2897bb1acf780bb5b`.
+Accelerator v3 uses a separate shared cache subdirectory. Live verification
+confirmed that both v2 and v3 retained their exact expected bytes.
+
+Additional native changes: strict direct UTF-8 encode/decode ABI methods,
+static immutable classification, split free extents, overflow guards, and
+serialized allocator metadata. The facade excludes surrogate-bearing text
+from direct encoding because Adobe's argument marshal silently truncates
+some valid supplementary characters. The ES3 URI path checks supplementary
+round trips before accepting the native URI result. Malformed or NUL-bearing
+decoded UTF-8 uses the replacement/fallback path.
+
+### Published v1.3.0 DLL versus final v1.4.0 DLL
+
+The v1.3.0 release asset was independently downloaded and verified against
+its pinned SHA-256 (f40f00cd79e479df2419fb77a84b1390e53671016186ee5c10aa6b7fa9cace88).
+Seven randomized paired rounds; 1 MiB payloads; prepared ctypes arguments,
+allocation/free included, result copy excluded. All numbers in microseconds.
+
+| Operation | v1.3.0 | v1.4.0 | Paired speedup |
+|---|---:|---:|---:|
+| Encode ASCII | 1546.37 | 488.40 | 3.17x |
+| Encode mixed Latin1 | 4364.60 | 897.07 | 5.02x |
+| Decode ASCII | 1469.63 | 479.33 | 3.20x |
+| Decode mixed Latin1 | 6262.97 | 646.43 | 9.62x |
+| Decode dense Latin1 | 5015.17 | 607.50 | 8.46x |
+| Decode MIME | 6254.83 | 674.03 | 9.38x |
+| Decode dense whitespace | 6642.23 | 1053.70 | 6.38x |
+
+At 64 KiB, mixed Latin1 decode achieved 10.02x. The 256-byte mixed encode
+case was effectively neutral (0.99x), reflecting ABI overhead.
+
+### Live Illustrator 31.0.1, ExtendScript 4.5.6
+
+| Operation | ES3 median (ms) | Minified native median (ms) | Ratio |
+|---|---:|---:|---:|
+| btoa, 55296 chars | 59.740 | 0.838 | 71.3x |
+| atob, 73728 chars | 82.224 | 0.833 | 98.7x |
+| encodeUtf8, 24576 chars, includes supplementary characters | 51.838 | 8.485 | 6.11x |
+| decodeUtf8, 57344 Base64 chars | 93.653 | 0.643 | 145.6x |
+
+The previous experimental minified candidate decoded the same Unicode
+workload in 12.604 ms; direct UTF-8 transport eliminated the Latin1
+round-trip and URI decode on valid input (19.6x lower measured latency).
+
+### Final gate
+
+- Full local release gate passed (typecheck, 426 unit checks, 135536 default
+  fuzz checks, vendor gates, static and live ESTC checks, composition
+  contract, six toolchain tests and final live qualification).
+- Both Clang and MSVC DLLs passed 179193 Base64/file oracle comparisons,
+  160053 strict Unicode comparisons and 18000 concurrent codec calls each.
+- 5999 independent live vectors passed per artifact (ES3, unminified
+  native, minified native); direct exports, installation semantics,
+  extracted native digest and binary file bytes verified.
+- Native Clang release DLL: 19968 bytes, SHA-256
+  affe595e0c17426527b87b7313cd0c06f9ed0630ef18eacdff8efc7ae92abf68.
+  Two same-machine builds produced identical bytes.
+- Final MSVC fallback: 16896 bytes, SHA-256
+  6a5f867c17ffb3f864dd5dbeb888d7575a0921d34ac3d5dde8ad5fc37cb74104.
+
+Remaining limits: C-string native ABI cannot directly represent embedded
+NUL; the old fallback/file route remains. Full integrated ASan/UBSan
+instrumentation and a fused register-resident transport pipeline have not
+been qualified. The performance comparisons are workstation-specific.

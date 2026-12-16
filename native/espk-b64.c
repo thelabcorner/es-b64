@@ -94,6 +94,12 @@ __declspec(dllimport) LPVOID __stdcall VirtualAlloc(
 __declspec(dllimport) BOOL __stdcall VirtualFree(
     LPVOID lpAddress, size_t dwSize, DWORD dwFreeType);
 
+/* SRWLOCK is one pointer, initialized to zero (Windows ABI). */
+__declspec(dllimport) void __stdcall AcquireSRWLockExclusive(void** lock);
+__declspec(dllimport) void __stdcall ReleaseSRWLockExclusive(void** lock);
+static void* g_arena_lock;
+#define ESPK_ALLOCATED ((void*)1)
+
 /* VirtualAlloc/VirtualFree flags (freestanding - no windows.h) */
 #define MEM_COMMIT 0x1000u
 #define MEM_RESERVE 0x2000u
@@ -170,8 +176,8 @@ static size_t strlen(const char* s)
  *     When a non-static segment's in_use hits 0, all its free-list blocks
  *     are unlinked and the region is VirtualFree'd (MEM_RELEASE) - RSS
  *     returns to the baseline when the host GC frees everything.
- *   - Blocks are not split on reuse (remainder lost), matching prior
- *     behavior and keeping the in_use accounting exact.
+ *   - Reuse splits large free extents and preserves sub-header remainders
+ *     in the allocated extent. A single SRW lock protects allocator metadata.
  */
 #define ESPK_POOL_SIZE (16u << 20)
 #define ESPK_GROW_SIZE (32u << 20)
@@ -255,10 +261,12 @@ ESPK_STATIC EspkSeg* espk_find_segment(const unsigned char* p)
    segment list, and return it; NULL on VirtualAlloc failure (true OOM). */
 ESPK_STATIC EspkSeg* espk_grow_segment(size_t need)
 {
-    size_t rsize = need + SEGSTRUCT_ROUND;
+    size_t rsize;
     unsigned char* region;
     EspkSeg* s;
     EspkSeg* tail;
+    if (need > (size_t)-1 - SEGSTRUCT_ROUND - ESPK_SEG_MASK) return NULL;
+    rsize = need + SEGSTRUCT_ROUND;
     if (rsize < ESPK_GROW_SIZE) {
         rsize = ESPK_GROW_SIZE;
     }
@@ -331,36 +339,40 @@ ESPK_STATIC size_t espk_total_capacity(void)
     return tot;
 }
 
-ESPK_STATIC void* espk_malloc(size_t n)
+static void* espk_malloc_locked(size_t n)
 {
-    size_t need = (n + sizeof(EspkHdr) + ESPK_ALIGN - 1) &
-                  ~(size_t)(ESPK_ALIGN - 1);
+    size_t need;
     EspkHdr* h;
     EspkHdr** pp;
     EspkSeg* s;
-    if (need == 0) {
-        need = sizeof(EspkHdr) + ESPK_ALIGN;
-    }
+    if (n > (size_t)-1 - sizeof(EspkHdr) - ESPK_ALIGN + 1) return NULL;
+    if (!n) n=1;
+    need=(n+sizeof(EspkHdr)+ESPK_ALIGN-1)&~(size_t)(ESPK_ALIGN-1);
     /* (a) first-fit over the free list */
     pp = (EspkHdr**)&g_free;
     while (*pp != NULL) {
         h = (EspkHdr*)*pp;
         if (h->size >= need) {
-            *pp = h->next;
-            h->size = need;
-            s = espk_seg_of_block((unsigned char*)h);
-            s->in_use += need;
+            size_t remainder=h->size-need;
+            s=espk_seg_of_block((unsigned char*)h);
+            if (remainder >= sizeof(EspkHdr)+ESPK_ALIGN) {
+                EspkHdr* tail=(EspkHdr*)((unsigned char*)h+need);
+                tail->size=remainder; tail->next=h->next;
+                *pp=tail; h->size=need;
+            } else *pp=h->next;
+            h->next=ESPK_ALLOCATED;
+            s->in_use+=h->size;
             return (void*)((unsigned char*)h + sizeof(EspkHdr));
         }
         pp = (EspkHdr**)&h->next;
     }
     /* (b) bump-allocate from segments (static/earlier segments first) */
     for (s = &g_seg0; s != NULL; s = s->next) {
-        if (s->bump + need <= s->cap) {
+        if (need <= s->cap - s->bump) {
             h = (EspkHdr*)(s->base + s->bump);
             s->bump += need;
             h->size = need;
-            h->next = NULL;
+            h->next = ESPK_ALLOCATED;
             s->in_use += need;
             return (void*)((unsigned char*)h + sizeof(EspkHdr));
         }
@@ -373,16 +385,15 @@ ESPK_STATIC void* espk_malloc(size_t n)
     h = (EspkHdr*)(s->base + s->bump);
     s->bump += need;
     h->size = need;
-    h->next = NULL;
+    h->next = ESPK_ALLOCATED;
     s->in_use += need;
     return (void*)((unsigned char*)h + sizeof(EspkHdr));
 }
 
-ESPK_STATIC void espk_free(void* p)
+static void espk_free_locked(void* p)
 {
     unsigned char* base;
     EspkHdr* h;
-    EspkHdr* it;
     EspkHdr* pred;
     EspkHdr* succ;
     EspkHdr** pp;
@@ -401,13 +412,14 @@ ESPK_STATIC void espk_free(void* p)
         return; /* foreign pointer */
     }
     h = (EspkHdr*)(base - sizeof(EspkHdr));
-    it = (EspkHdr*)g_free;
-    while (it != NULL) {
-        if ((void*)it == (void*)h) {
-            return; /* double free */
-        }
-        it = (EspkHdr*)it->next;
-    }
+    /* Validate the allocated-state marker and bounds before reading/writing
+       free-list state. Markers survive ordinary coalescing as non-live. */
+    if ((size_t)((unsigned char*)h-seg->base)>=seg->bump ||
+        seg->bump-(size_t)((unsigned char*)h-seg->base)<sizeof(EspkHdr)+ESPK_ALIGN ||
+        h->next!=ESPK_ALLOCATED || h->size<sizeof(EspkHdr)+ESPK_ALIGN ||
+        (h->size&(ESPK_ALIGN-1)) ||
+        h->size>seg->bump-(size_t)((unsigned char*)h-seg->base) ||
+        h->size>seg->in_use) return;
     seg->in_use -= h->size;
     /* address-ordered insert (pointer order via integer casts - regions from
        separate VirtualAlloc calls are unrelated objects) */
@@ -444,6 +456,22 @@ ESPK_STATIC void espk_free(void* p)
     }
 }
 
+ESPK_STATIC void* espk_malloc(size_t n)
+{
+    void* p;
+    AcquireSRWLockExclusive(&g_arena_lock);
+    p=espk_malloc_locked(n);
+    ReleaseSRWLockExclusive(&g_arena_lock);
+    return p;
+}
+ESPK_STATIC void espk_free(void* p)
+{
+    if (!p) return;
+    AcquireSRWLockExclusive(&g_arena_lock);
+    espk_free_locked(p);
+    ReleaseSRWLockExclusive(&g_arena_lock);
+}
+
 /* ---- mandatory entry points ---- */
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
@@ -458,7 +486,7 @@ ESABI_INITIALIZE_FUNCTION
 {
     (void)argv;
     (void)argc;
-    return "b64encode_s,b64decode_s,b64decodeToFile_ss";
+    return "b64encode_s,b64decode_s,b64decodeToFile_ss,b64encodeUtf8_s,b64decodeUtf8_s";
 }
 
 ESABI_VERSION_FUNCTION
@@ -495,26 +523,24 @@ static const char b64_alphabet[] =
  * Invalid detection in the decode is branchless per quad: every valid value
  * is 0x00-0x3F, so `(v & 0x80) != 0` identifies -1/-2/-3 in one mask op
  * over the OR of a quad's values. */
-static signed char T[256];
-static int T_init = 0;
-
-static void init_T(void)
-{
-    int i;
-    for (i = 0; i < 256; i++) {
-        T[i] = -1;
-    }
-    for (i = 0; i < 64; i++) {
-        T[(unsigned char)b64_alphabet[i]] = (signed char)i;
-    }
-    T[(int)'='] = -3;
-    T[(int)' '] = -2;
-    T[(int)'\t'] = -2;
-    T[(int)'\n'] = -2;
-    T[(int)'\f'] = -2;
-    T[(int)'\r'] = -2;
-    T_init = 1;
-}
+static const signed char T[256] = {
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-2,-2,-1,-2,-2,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -2,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,62,-1,-1,-1,63,
+    52,53,54,55,56,57,58,59,60,61,-1,-1,-1,-3,-1,-1,
+    -1,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,
+    15,16,17,18,19,20,21,22,23,24,25,-1,-1,-1,-1,-1,
+    -1,26,27,28,29,30,31,32,33,34,35,36,37,38,39,40,
+    41,42,43,44,45,46,47,48,49,50,51,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+    -1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,
+};
 
 #define IS_BAD(v) (((v) & 0x80) != 0)
 
@@ -990,7 +1016,6 @@ static long b64_decode_raw(const char* in, size_t n, unsigned char** outp, size_
     unsigned char* buf;
     long rc;
     size_t sn;
-    if (!T_init) init_T();
     if (n == (size_t)-1) return ESB64_ERR_NO_MEM;
     buf = (unsigned char*)espk_malloc(n+1);
     if (!buf) return ESB64_ERR_NO_MEM;
@@ -1521,6 +1546,27 @@ ESABI_DIRECT_FUNCTION(b64decodeToFile)
  * units, then base64-encode with padding.
  */
 #define ESPK_HIGH 0x8080808080808080ull
+static size_t encode_scalar_tail(const unsigned char *p,size_t n,char *out)
+{
+    size_t i=0,o=0;
+    while (n-i>=3) {
+        unsigned long v=((unsigned long)p[i]<<16)|((unsigned long)p[i+1]<<8)|p[i+2];
+        out[o++]=b64_alphabet[(v>>18)&63]; out[o++]=b64_alphabet[(v>>12)&63];
+        out[o++]=b64_alphabet[(v>>6)&63]; out[o++]=b64_alphabet[v&63];
+        i+=3;
+    }
+    if (n-i==1) {
+        unsigned long v=(unsigned long)p[i]<<16;
+        out[o++]=b64_alphabet[(v>>18)&63]; out[o++]=b64_alphabet[(v>>12)&63];
+        out[o++]='='; out[o++]='=';
+    } else if (n-i==2) {
+        unsigned long v=((unsigned long)p[i]<<16)|((unsigned long)p[i+1]<<8);
+        out[o++]=b64_alphabet[(v>>18)&63]; out[o++]=b64_alphabet[(v>>12)&63];
+        out[o++]=b64_alphabet[(v>>6)&63]; out[o++]='=';
+    }
+    out[o]=0;
+    return o;
+}
 #if defined(ESPK_AVX2_DISPATCH)
 /* SIMD encoder: Muła and Lemire, ACM TWEB 2018, DOI 10.1145/3132709.
  * Reshuffle/translation technique also appears in aklomp/base64.
@@ -1622,27 +1668,6 @@ static long encode_recover_latin1(const unsigned char *in,size_t n,
     return ESABI_OK;
 }
 
-static size_t encode_scalar_tail(const unsigned char *p,size_t n,char *out)
-{
-    size_t i=0,o=0;
-    while (n-i>=3) {
-        unsigned long v=((unsigned long)p[i]<<16)|((unsigned long)p[i+1]<<8)|p[i+2];
-        out[o++]=b64_alphabet[(v>>18)&63]; out[o++]=b64_alphabet[(v>>12)&63];
-        out[o++]=b64_alphabet[(v>>6)&63]; out[o++]=b64_alphabet[v&63];
-        i+=3;
-    }
-    if (n-i==1) {
-        unsigned long v=(unsigned long)p[i]<<16;
-        out[o++]=b64_alphabet[(v>>18)&63]; out[o++]=b64_alphabet[(v>>12)&63];
-        out[o++]='='; out[o++]='=';
-    } else if (n-i==2) {
-        unsigned long v=((unsigned long)p[i]<<16)|((unsigned long)p[i+1]<<8);
-        out[o++]=b64_alphabet[(v>>18)&63]; out[o++]=b64_alphabet[(v>>12)&63];
-        out[o++]=b64_alphabet[(v>>6)&63]; out[o++]='=';
-    }
-    out[o]=0;
-    return o;
-}
 #define B64_ENC_SHUFFLE _mm_setr_epi8(1,0,2,1,4,3,5,4,7,6,8,7,10,9,11,10)
 #define B64_ENC_OFFSETS _mm_setr_epi8(65,71,-4,-4,-4,-4,-4,-4,-4,-4,-4,-4,-19,-16,0,0)
 static __m128i encode12(__m128i x)
@@ -1842,6 +1867,57 @@ ESABI_DIRECT_FUNCTION(b64encode)
         return rc;
     }
     esabi_value_set_string(retval, out);
+    return ESABI_OK;
+}
+
+/* Direct UTF-8 transport: the host already marshals well-formed Unicode
+ * as UTF-8. Avoid a second trip through Latin1 and the ES3 URI codec.
+ * Undefined is a fail-open sentinel for unrepresentable or invalid text.
+ * Windows strict UTF-8 validation rejects overlongs, surrogates and
+ * out-of-range scalars. The existing ES3 lane owns replacement semantics.
+ */
+static int valid_utf8_wire(const char* s,size_t n)
+{
+    if (!n) return 1;
+    if (n>0x7fffffffu) return 0;
+    return MultiByteToWideChar(CP_UTF8,8u,s,(int)n,NULL,0)>0;
+}
+ESABI_DIRECT_FUNCTION(b64encodeUtf8)
+{
+    const char* in;
+    size_t n;
+    char* out;
+    if (argc!=1 || argv[0].type!=ESABI_TYPE_STRING) return ESABI_ERR_BAD_ARGUMENTS;
+    in=argv[0].payload.string_value;
+    n=strlen(in);
+    if (!valid_utf8_wire(in,n)) { esabi_value_set_undefined(retval); return ESABI_OK; }
+    if (n>(size_t)-1-2 || (n+2)/3>((size_t)-1-1)/4) return ESB64_ERR_NO_MEM;
+    out=(char*)espk_malloc(((n+2)/3)*4+1);
+    if (!out) return ESB64_ERR_NO_MEM;
+#if defined(ESPK_AVX2_DISPATCH)
+    if (n>=256 && cpu_has_avx2()) encode_avx2((const unsigned char*)in,n,out);
+    else encode_ssse3((const unsigned char*)in,n,out);
+#else
+    encode_scalar_tail((const unsigned char*)in,n,out);
+#endif
+    esabi_value_set_string(retval,out);
+    return ESABI_OK;
+}
+ESABI_DIRECT_FUNCTION(b64decodeUtf8)
+{
+    unsigned char* raw=NULL;
+    size_t n=0,high=0;
+    long rc;
+    if (argc!=1 || argv[0].type!=ESABI_TYPE_STRING) return ESABI_ERR_BAD_ARGUMENTS;
+    rc=b64_decode_raw(argv[0].payload.string_value,strlen(argv[0].payload.string_value),&raw,&n);
+    if (rc!=ESABI_OK) return rc;
+    if (!count_transport(raw,n,&high) || (high && !valid_utf8_wire((const char*)raw,n))) {
+        espk_free(raw);
+        esabi_value_set_undefined(retval);
+        return ESABI_OK;
+    }
+    raw[n]=0;
+    esabi_value_set_string(retval,(char*)raw);
     return ESABI_OK;
 }
 

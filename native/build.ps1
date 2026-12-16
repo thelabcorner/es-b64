@@ -16,6 +16,13 @@ param(
 
 $ErrorActionPreference = "Stop"
 $here = Split-Path -Parent $MyInvocation.MyCommand.Path
+$repo = Split-Path -Parent $here
+$esabiRoot = Join-Path $repo "deps\esabi"
+$expectedEsabi = "3e99040c43cef573b477ad372b2a3a96c4d3a7d7"
+$pin = & git -C $esabiRoot rev-parse HEAD
+if ($LASTEXITCODE -ne 0 -or $pin -ne $expectedEsabi) { throw "ESABI must be initialized at $expectedEsabi" }
+$dirty = & git -C $esabiRoot status --porcelain --untracked-files=all
+if ($LASTEXITCODE -ne 0 -or $dirty) { throw "ESABI dependency must be clean" }
 $esabiInclude = Join-Path $here "..\deps\esabi\include"
 if (-not (Test-Path (Join-Path $esabiInclude "esabi\esabi.h"))) {
     throw "ESABI dependency missing. Run: git submodule update --init --recursive"
@@ -47,10 +54,22 @@ New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
 $dllName = "ESB64Native.dll"
 if ($Name) { $dllName = $Name }
+if ($dllName -notmatch '^[A-Za-z0-9_-]+\.dll$') { throw "Name must be a simple DLL filename" }
 
 $src = Join-Path $here "espk-b64.c"
 $obj = Join-Path $here "espk-b64.obj"
 $out = Join-Path $outDir $dllName
+$receiptPath = Join-Path $outDir ([IO.Path]::GetFileNameWithoutExtension($dllName) + ".build.json")
+if (Test-Path $receiptPath) { Remove-Item -LiteralPath $receiptPath -Force }
+$inputNames = @("native/espk-b64.c","native/build.ps1","deps/esabi/include/esabi/esabi.h","deps/esabi/include/esabi/externalobject.h","deps/esabi/include/esabi/value.h","deps/esabi/LICENSE")
+function Get-InputDigests {
+    $result = [ordered]@{}
+    foreach ($inputName in $inputNames) {
+        $result[$inputName] = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $repo $inputName)).Hash.ToLowerInvariant()
+    }
+    return $result
+}
+$inputDigests = Get-InputDigests
 
 # Locate clang + lld (family toolchain): env override, emsdk default, then
 # any LLVM install found by vswhere.
@@ -82,7 +101,9 @@ foreach ($ip in ($env:INCLUDE -split ';')) {
 }
 
 $built = $false
+$compilerLane = ""
 if ($clang -and $lld -and (Test-Path $clang) -and (Test-Path $lld)) {
+    $compilerLane = "clang-lld"
     Write-Output "ESB64Native build: clang+lld (freestanding, x86-64-v2, -O3 -flto)"
     & $clang --target=x86_64-pc-windows-msvc -O3 -ffast-math -ffreestanding `
         -fno-stack-protector -mno-stack-arg-probe -fno-builtin `
@@ -93,8 +114,10 @@ if ($clang -and $lld -and (Test-Path $clang) -and (Test-Path $lld)) {
     if ($LASTEXITCODE -ne 0) { throw "lld failed with exit $LASTEXITCODE" }
     $built = $true
 } elseif (Get-Command cl -ErrorAction SilentlyContinue) {
+    $compilerLane = "msvc"
     Write-Output "ESB64Native build: MSVC fallback (freestanding, /nodefaultlib)"
-    # /O2 implies /Oi; this DLL defines its own freestanding libc functions.
+    # /O2 enables /Oi; the freestanding C implementation owns these libc
+    # names, so MSVC must not reject their definitions as intrinsics.
     & cl /nologo /O2 /Oi- /GS- /I"$esabiInclude" /c "$src" /Fo:"$obj"
     if ($LASTEXITCODE -ne 0) { throw "cl failed with exit $LASTEXITCODE" }
     & link /dll /nodefaultlib /entry:DllMain /subsystem:windows /machine:x64 `
@@ -106,8 +129,16 @@ if ($clang -and $lld -and (Test-Path $clang) -and (Test-Path $lld)) {
 }
 
 if ($built) {
+    $after = Get-InputDigests
+    foreach ($inputName in $inputNames) {
+        if ($inputDigests[$inputName] -ne $after[$inputName]) { throw "Native build input changed: $inputName" }
+    }
     Write-Output ""
     $size = (Get-Item $out).Length
+    $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $out).Hash.ToLowerInvariant()
+    $receipt = [ordered]@{schemaVersion=1;esabiCommit=$expectedEsabi;compilerLane=$compilerLane;inputs=$inputDigests;bytes=$size;sha256=$hash}
+    [IO.File]::WriteAllText($receiptPath, ($receipt | ConvertTo-Json -Depth 5) + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
+    Write-Output "Native build receipt: $hash ($compilerLane; ESABI $expectedEsabi)"
     Write-Output "Built: $out ($size bytes)"
     try { & dumpbin /exports $out | Select-Object -First 20 } catch { }
     Remove-Item -LiteralPath $obj -Force -ErrorAction SilentlyContinue

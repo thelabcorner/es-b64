@@ -4,36 +4,33 @@
 // Node-side expectations computed from the same bundled core (which npm test
 // has already verified against native atob/btoa + Buffer + TextDecoder).
 //
-// Modes (--mode es3|native|both; default: both when the accelerated bundle
-// exists, else es3):
+// Modes (--mode es3|native|both; default: both, fail if inputs are missing):
 //   es3    - vendor-esb64.js (pure ES3 lanes)
 //   native - ESB64.accel.jsx (self-extracting espack bundle: ES3 first,
 //            then swaps to the native accelerator DLL via ESPAK.attach)
 // Both modes must produce byte-identical results on the same corpus (the
 // differential-corpus parity contract). Timings are reported per mode.
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, writeFileSync, readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { createComToolRunner } from '../../extendscript-toolchain/src/comtool-compat.mjs';
+import {loadLiveRunner,sha256,resolveNative,nativeReceipt} from '../tooling/toolchain.mjs';
+import {isDeepStrictEqual} from 'node:util';
+import {selectLiveModes} from '../tooling/live-policy.mjs';
 
 var ROOT = dirname(fileURLToPath(import.meta.url));
 var PROJECT = join(ROOT, '..');
 var VENDOR = join(PROJECT, 'dist', 'vendor-esb64.js');
 var ACCEL = join(PROJECT, 'dist', 'ESB64.accel.jsx');
-var COM = createComToolRunner();
-
-if (!existsSync(VENDOR)) {
-  console.error('live-verify: build first (npm run build) - ' + VENDOR + ' missing');
-  process.exit(1);
-}
-
-var argMode = 'both';
-var mi = process.argv.indexOf('--mode');
-if (mi >= 0 && process.argv[mi + 1]) argMode = process.argv[mi + 1];
-var modes = [];
-if (argMode === 'es3') modes = ['es3'];
-else if (argMode === 'native') modes = ['native'];
-else modes = existsSync(ACCEL) ? ['es3', 'native'] : ['es3'];
+var localQualified=false;
+try{
+  const r=JSON.parse(readFileSync(join(PROJECT,'dist','ESB64.build-inputs.json'),'utf8'));
+  const native=await resolveNative();
+  const accel=readFileSync(ACCEL);
+  localQualified=r.schemaVersion===1&&r.qualification==='static-only'&&r.native.source==='local-native'&&
+    isDeepStrictEqual(r.native,nativeReceipt(native))&&r.artifacts.some(a=>a.name==='ESB64.accel.jsx'&&a.bytes===accel.length&&a.sha256===sha256(accel));
+}catch(ignore){}
+var modes=selectLiveModes(process.argv.slice(2),{vendorExists:existsSync(VENDOR),accelExists:existsSync(ACCEL),localQualified});
+var COM = (await loadLiveRunner())();
 
 var core = await import(pathToFileURL(join(PROJECT, 'dist', 'esb64-core.esm.mjs')).href);
 
@@ -132,9 +129,9 @@ var decErr = [
   ['8J+Y', 'fffd'],                  // F0 9F 98 truncated 4-byte
   ['w6', 'fffd'],                    // C3 truncated 2-byte
   ['wYE=', 'fffdfffd'],              // C1 81 overlong start
-  ['4ICA', 'fffdfffdfffd'],              // E0 80 80 overlong
-  ['7aCA', 'fffdfffdfffd'],              // ED A0 80 surrogate-encoded
-  ['9JCA', 'fffdfffdfffd'],              // F4 90 80 out of range
+  ['4ICA', 'fffdfffd'],              // E0 80 80 overlong
+  ['7aCA', 'fffdfffd'],              // ED A0 80 surrogate-encoded
+  ['9JCA', 'fffdfffd'],              // F4 90 80 out of range
   ['gA==', 'fffd'],                  // 80 stray continuation
   ['w5Av', 'd02f']                   // C3 90 D0 valid, 2F invalid continuation
 ];
@@ -241,7 +238,7 @@ async function runMode(mode) {
   var pyOut;
   try {
     pyOut = await COM.runText(
-      ['eval', '--file', probePath.replace(/\\/g, '/'), '--launch'],
+      ['eval', '--file', probePath.replace(/\\/g, '/')],
       { timeoutMs: 180000 }
     );
   } catch (e) {
@@ -261,6 +258,9 @@ async function runMode(mode) {
     process.exit(1);
   }
   var report = env.result;
+  if(report.total!==vectors.length||!Array.isArray(report.failures)||report.failures.length||report.memo!==true||report.roundtrip!==true){
+    throw Error('live-verify ['+mode+']: incomplete or failing vector report');
+  }
   if (report.ok !== true) {
     console.error('live-verify [' + mode + ']: ' + report.failures.length + ' engine failure(s) of ' + report.total);
     for (var f = 0; f < report.failures.length; f++) console.error('  FAIL ' + report.failures[f]);

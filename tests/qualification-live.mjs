@@ -4,7 +4,7 @@ import {resolve,dirname,join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
 const root=resolve(dirname(fileURLToPath(import.meta.url)),'..');
-if(!process.env.ESTC_ROOT)throw Error('Set ESTC_ROOT to the qualified ESTC package root');
+if(!process.env.ESTC_ROOT)process.env.ESTC_ROOT=join(root,'node_modules','extendscript-toolchain');
 const {createLegacyComToolV2Runner}=await import(pathToFileURL(join(process.env.ESTC_ROOT,'src/comtool-v2-compat.mjs')).href);
 const probe=function probe(path,mode,vectors,bench,outputPath){
   var g=$.global, names=["ESB64","ESPAK","ESPACK","atob","btoa"], prior=[],had=[],i;
@@ -18,16 +18,16 @@ const probe=function probe(path,mode,vectors,bench,outputPath){
     if(isNative!==(mode==="native"))throw Error("mode "+lib.acceleration+" error "+(g.ESPAK?g.ESPAK.lastError():""));
     function fromHex(s){var r="",i;for(i=0;i<s.length;i+=4)r+=String.fromCharCode(parseInt(s.substring(i,i+4),16));return r;}
     function hex(s){var r="",i,c;for(i=0;i<s.length;i++){c=s.charCodeAt(i).toString(16);r+=("0000"+c).slice(-4);}return r;}
-    var errors=[],fail=0,v,x,e,r,thrown,err;
+    var errors=[],fail=0,failuresByOp={},v,x,e,r,thrown,err;
     for(i=0;i<vectors.length;i++){
       v=vectors[i];x=fromHex(v[1]);e=v[2]===null?null:fromHex(v[2]);r=null;thrown=false;err="";
       try{r=lib[v[0]](x);}catch(ex){thrown=true;err=ex.name;}
       if((e===null&&(!thrown||err!==v[3]))||(e!==null&&(thrown||r!==e))){
-        fail++;if(errors.length<12)errors[errors.length]=i+":"+v[0]+":"+v[1].substring(0,100)+":"+v[2]+":"+(thrown?err:hex(String(r)).substring(0,100));
+        fail++;failuresByOp[v[0]]=(failuresByOp[v[0]]||0)+1;if(errors.length<12)errors[errors.length]=i+":"+v[0]+":"+v[1].substring(0,100)+":"+v[2]+":"+(thrown?err:hex(String(r)).substring(0,100));
       }
     }
     var rows=["engine="+$.version,"mode="+(isNative?"native":"es3"),"vectors="+vectors.length,"failed="+fail];
-    if(fail)return rows.concat(errors).join("\n");
+    if(fail){for(var k in failuresByOp)rows.push(k+" failures="+failuresByOp[k]);return rows.concat(errors).join("\n");}
     var customA=function(){return "customA";},customB=function(){return "customB";};
     g.atob=customA;g.btoa=customB;lib.install();
     if(g.atob!==customA||g.btoa!==customB)throw Error("gap-fill clobbered caller functions");
@@ -45,6 +45,10 @@ const probe=function probe(path,mode,vectors,bench,outputPath){
       if(loaded.lib.b64decode("Yf8=")!=="a"+String.fromCharCode(255))throw Error("direct decode");
       if(typeof loaded.lib.b64decode("AA==")!=="undefined")throw Error("NUL sentinel");
       if(loaded.lib.b64decodeToFile("AAECA/8=",outputPath)!==5)throw Error("binary file direct");
+      if(typeof loaded.lib.b64encodeUtf8!=="function"||typeof loaded.lib.b64decodeUtf8!=="function")throw Error("direct Unicode exports missing");
+      var unicode=String.fromCharCode(0xe9,0x65e5);
+      if(loaded.lib.b64encodeUtf8(unicode)!=="w6nml6U="||loaded.lib.b64decodeUtf8("w6nml6U=")!==unicode)throw Error("direct Unicode channel");
+      if(typeof loaded.lib.b64decodeUtf8("AA==")!=="undefined"||typeof loaded.lib.b64decodeUtf8("4ICA")!=="undefined")throw Error("direct Unicode fallback sentinel");
       rows[rows.length]="direct=PASS";
     }
     function grow(s,n){var r=s;while(r.length<n)r+=r;return r.substring(0,n);}
@@ -86,6 +90,16 @@ for(let i=0;i<300;i++){
   add('encodeUtf8',x,Buffer.from(te.encode(x)).toString('base64'));
 }
 const bench=[];
+for(const x of ['\ufeff','\ufffe','\uffff','\u0000','\u0001','\udbff\udfff','\ue000','a\ud800b','\udc00z','a\u0000b','\ufeff日本😀']){
+  const bytes=Buffer.from(te.encode(x)), b64=bytes.toString('base64');
+  add('encodeUtf8',x,b64);add('decodeUtf8',b64,td.decode(bytes));
+}
+for(let i=0;i<1024;i++){
+  let cp=(Math.imul(i,104729)>>>0)%0x110000;
+  if(cp>=0xd800&&cp<=0xdfff)cp+=0x800;
+  const x=String.fromCodePoint(cp),bytes=Buffer.from(te.encode(x)),b64=bytes.toString('base64');
+  add('encodeUtf8',x,b64);add('decodeUtf8',b64,x);
+}
 for(const op of ['btoa','atob','encodeUtf8','decodeUtf8']){
   const ps=[];
   for(let j=0;j<5;j++){

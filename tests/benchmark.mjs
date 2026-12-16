@@ -18,5 +18,6 @@ var bigB64 = encodeUtf8(big);
 var t1 = process.hrtime.bigint();
 var back = decodeUtf8(bigB64);
 var t2 = process.hrtime.bigint();
+if(back!==big)throw Error('ESB64 large-payload roundtrip failed');
 console.log('4.2M-char unicode payload: encodeUtf8 ' + Number(t1 - t0) / 1e6 + ' ms, decodeUtf8 ' +
   Number(t2 - t1) / 1e6 + ' ms, roundtrip-ok=' + (back === big) + ', out ' + bigB64.length + ' chars');

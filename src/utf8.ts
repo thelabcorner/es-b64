@@ -45,7 +45,12 @@ export function utf8Encode(text: any): string {
   if (INVALID_SURROGATE_RE.test(raw)) return utf8EncodeHandrolled(raw);
   try {
     if (typeof encodeURIComponent === 'function' && typeof unescape === 'function') {
-      return unescape(encodeURIComponent(raw));
+      var encoded = encodeURIComponent(raw);
+      // Some ExtendScript builds silently drop even well-formed supplementary
+      // characters. Check the inverse for surrogate-bearing strings.
+      if (!SURROGATE_RE.test(raw) || decodeURIComponent(encoded) === raw) {
+        return unescape(encoded);
+      }
     }
   } catch (e) {
     // URIError on lone surrogates: fall through to the hand-rolled lane
@@ -54,10 +59,14 @@ export function utf8Encode(text: any): string {
 }
 
 export function utf8EncodeFast(text: any): string {
-  // Caller-warranted lane: throws URIError on lone surrogates, no fallback.
+  // Strict lane: reject lone surrogates; recover host URI defects on valid text.
   var raw = String(text);
   if (INVALID_SURROGATE_RE.test(raw)) throw new URIError('Malformed UTF-16');
-  return unescape(encodeURIComponent(raw));
+  try {
+    var encoded = encodeURIComponent(raw);
+    if (!SURROGATE_RE.test(raw) || decodeURIComponent(encoded) === raw) return unescape(encoded);
+  } catch (e) { /* valid UTF-16 can still fail in ExtendScript's URI implementation */ }
+  return utf8EncodeHandrolled(raw);
 }
 
 export function utf8EncodeHandrolled(text: any): string {
@@ -178,6 +187,7 @@ export function utf8Decode(bytesText: any): string {
 // Reject all non-ASCII code units, not just Latin1 high bytes.
 var NON_ASCII_RE = /[^\x00-\x7f]/;
 // No unpaired UTF-16 surrogates. Bounded lookahead/alternation only.
+var SURROGATE_RE = /[\uD800-\uDFFF]/;
 var INVALID_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]/;
 
 export var MEMO_ENTRIES = 8;

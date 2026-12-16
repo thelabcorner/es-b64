@@ -1,5 +1,7 @@
 node_modules/
 dist/
+.esb64-cache/
+tests/.esb64-test-*.bundle.mjs
 native/bin/
 *.obj
 .idea/

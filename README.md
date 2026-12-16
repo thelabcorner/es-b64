@@ -146,6 +146,18 @@ The codecs are **byte-identical to the browser/Node native implementations by co
 
 ## Features
 
+**v1.4.0 — SIMD and Unicode release.** The Windows x64 accelerator now uses
+SSSE3/AVX2 Base64 kernels, vectorized Latin1 transport and forgiving
+whitespace compaction, direct native UTF-8 decoding, and direct UTF-8
+encoding for NUL-free BMP text. Surrogate-bearing input falls back to
+the lossless Unicode path because Adobe's ExternalObject argument
+marshal can silently truncate supplementary characters. Invalid UTF-8,
+NUL-bearing values and unsupported native methods retain the ES3
+replacement/fallback contract. The arena now splits reused extents and
+serializes metadata updates across callers. See
+[performance qualification](PERFORMANCE-QUALIFICATION.md) for the
+benchmark methodology, native ABI and live-engine results.
+
 - **Drop-in `atob`/`btoa`**: standard semantics, `InvalidCharacterError`-named errors. Installs the globals only when absent (true polyfill semantics — unlike ESON, which *replaces* the native JSON because the native one is permissive; a native base64, where it exists, is already spec-correct).
 - **WHATWG forgiving-base64 `atob`**: strips ASCII whitespace, tolerates missing padding, rejects `length % 4 == 1` and non-alphabet characters. Matches the WPT `base64.json` corpus (80/80 vectors) that Chrome/Firefox/Safari test against.
 - **Extended UTF-8 lanes** (`encodeUtf8` / `decodeUtf8`): round-trip any Unicode string through base64. WHATWG TextEncoder/Decoder semantics — lone surrogates become U+FFFD, malformed byte sequences become U+FFFD.
@@ -162,7 +174,7 @@ The codecs are **byte-identical to the browser/Node native implementations by co
 | | **Runtime build** | **Full build** | **Accel build (recommended)** |
 |---|---|---|---|
 | Files | `vendor-esb64-runtime.js` | `vendor-esb64.js`, `ESB64.jsx` | `ESB64.accel.jsx` (minified: `ESB64.accel.min.jsx`) |
-| Size | 10.1 KB | 18.0 KB / 18.2 KB | 69.7 KB (45.7 KB minified) |
+| Size (v1.4.0, approximate) | 8.7 KB | 17.0 KB / 16.7 KB | 83.2 KB (58.6 KB minified) |
 | API | `atob`, `btoa` only | `atob`, `btoa`, `encodeUtf8`, `decodeUtf8`, `utf8Encode`, `utf8Decode`, `capabilities`, `install`, `benchmark`, `classifyGlobalB64` | the full facade; `atob`/`btoa` (+ `encodeLatin1`/`decodeLatin1`) swap to the native lane via `ESPAK.attach` — ES3-first, full fallback; `ESB64.acceleration` = `"native"` \| `"es3"` |
 | Installs global `atob`/`btoa` | yes | yes | no (facade + native swap only; use the vendor builds for global install) |
 | Best for | per-eval injection, anything that only needs base64 | plugins/scripts that also need the UTF-8 codec, capability probing, or benchmarks | single-file distribution with the native base64 lane (Windows x64) — the recommended default |
@@ -480,13 +492,15 @@ ESB64 is the first consumer of **[espack](https://github.com/thelabcorner/espack
 this bundle is the accelerator-only form ("1") — the WHATWG-exact native
 base64 DLL (`native/espk-b64.c`, built by `npm run native-build`) is embedded
 as base64 inside a single `.jsx` at build time, unpacked **once per system**
-into the shared `%LOCALAPPDATA%\espack\` dir (reused by every espack bundle
-on the machine), loaded via `ExternalObject`, and then swaps `btoa`/`atob`
-(and the `encodeLatin1`/`decodeLatin1` aliases) to the native lane via
+into the versioned shared `%LOCALAPPDATA%\espack\v3\` directory (v2
+remains in its historical directory), loaded via `ExternalObject`, and
+then swaps `btoa`/`atob`, the Latin1 aliases and the UTF-8 composition lanes via
 `ESPAK.attach` — the ES3 fallback IS the extractor.
 
-Build: `npm run build:accel` (requires `npm run native-build` + the sibling
-`espack` repo). Emits `dist/ESB64.accel.jsx` — a self-contained single file;
+Build: `npm ci`, `git submodule update --init --recursive`,
+`npm run native-build`, then `npm run build:accel`. The build uses locked
+ESTC, ESPACK and ESMIN dependencies rather than sibling checkouts.
+Emits `dist/ESB64.accel.jsx` — a self-contained single file;
 `dist/ESB64.jsx`/`vendor-*` remain the pure-ES3 artifacts. The DLL also
 exposes `b64decodeToFile(b64, path)` — the native payload-extraction lane
 other espack bundles use to decode their own DLLs straight to disk
@@ -499,7 +513,7 @@ manifest-v2 library/capability provider. The manifest records:
 
 - library identity/version and exact facade SHA-256/provenance;
 - the ESB64 activation contract (`atob`, `btoa`, UTF-8 encode/decode);
-- the optional `esb64.native` capability backed by `ESB64Native_v2.dll`;
+- the optional `esb64.native` capability backed by `ESB64Native_v3.dll`;
 - ESPACK composer provenance and the accelerator SHA-256.
 
 Downstream bundles such as ESON and ESLOG merge that manifest transitively.
@@ -544,13 +558,13 @@ freestanding allocator wrote its free-list header at `p - 16` without
 validation — a foreign pointer (e.g. the static `ESInitialize` signature
 literal) or a double-free corrupted the host heap (verified: Illustrator
 access violations in ntdll heap code). `espk_free` now validates block
-bounds + alignment and scans the free list for the block (foreign
-pointers and double-frees are ignored no-ops). Allocation is a
+bounds, alignment and an allocated-state marker (foreign pointers and
+ordinary double-frees are ignored). Allocation is a
 **segmented growable arena**: a 16 MiB static BSS segment (zeroed, no
 file footprint) plus `VirtualAlloc`-backed growth segments (32 MiB
 default per-segment size; the segment count is unbounded — no fixed
 ceiling for the host to accumulate into), served from an address-ordered
-free list that coalesces adjacent frees within the same segment
+free list that splits sufficiently large reused extents and coalesces adjacent frees within the same segment
 (cross-segment merge would corrupt release accounting). Allocations come
 from a first-fit scan of the free list, else a bump from existing
 segments (static first), else a new growth segment. Each segment tracks
