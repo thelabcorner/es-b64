@@ -2,7 +2,7 @@
   "repo": "es-b64",
   "title": "ESB64",
   "subtitle": "UTF-8 bytes. Base64.",
-  "description": "Twenty-four actual input bits regroup from three bytes into four sextets.",
+  "description": "Three actual UTF-8 bytes regroup into four sextets, retaining every bit in order. The resulting Base64 alphabet indices are represented in the output inspector.",
   "versions": {
     "sieve": "15ce4ab6d9b5021e63f156a1c1683f36158a179f",
     "phasor": "00c45d604b15c9178000f2b9d264e4b5a2deba2d"
@@ -13,84 +13,182 @@
     1200,
     400
   ],
-  "duration": 8000,
+  "duration": 10000,
   "fps": 16,
-  "svgSha256": "10f29a99bcdece815b5200f54e87b64ff3d148b5c80f2455068414a28f97e33a",
-  "stillSha256": "d486394a3b347d973e3463d7ab028cd8485cadeb423315af07b4855f06f1bcd4",
+  "svgSha256": "6e31e9820d54d0c514f1c8db9e2dc3e9252bfb677b860d8b4dd42b10f1466411",
+  "stillSha256": "9dbcba522ae18a1f08792ab24fb7c9d5250fa0bdeee20d9a0149cf5eaaf911f4",
   "sieveReport": {
     "strategy": "hybrid",
     "objective": "playback",
-    "width": 216,
-    "height": 156,
-    "columns": 216,
-    "rows": 156,
-    "cells": 33696,
-    "intervals": 128,
-    "sampleCount": 4346784,
-    "durationMs": 8000,
+    "width": 320,
+    "height": 224,
+    "columns": 320,
+    "rows": 224,
+    "cells": 71680,
+    "intervals": 160,
+    "sampleCount": 11540480,
+    "durationMs": 10000,
     "fps": 16,
-    "bytes": 1212365,
-    "staticCells": 27957,
-    "dynamicCells": 5739,
-    "changedCells": 42620,
+    "bytes": 895513,
+    "staticCells": 60097,
+    "dynamicCells": 11583,
+    "changedCells": 38046,
     "loopSeamCells": 0,
-    "cohorts": 4418,
-    "tracks": 176,
-    "paths": 177,
-    "geometryCopies": 43846,
-    "selectionScore": 1933261,
+    "cohorts": 1145,
+    "tracks": 239,
+    "paths": 239,
+    "geometryCopies": 30910,
+    "selectionScore": 1874457,
     "candidateBytes": {
-      "frames": 3227471,
-      "cohorts": 1616256,
-      "intervals": 893212,
-      "dyadic": 1428914,
-      "hybrid": 1212365
+      "cohorts": 611721,
+      "intervals": 735390,
+      "dyadic": 1782968,
+      "hybrid": 895513
     },
     "candidateMetrics": {
-      "frames": {
-        "bytes": 3227471,
-        "tracks": 1,
-        "paths": 2,
-        "geometryCopies": 118804,
-        "score": 12913980,
-        "peakVisibleTracks": 1
-      },
       "cohorts": {
-        "bytes": 1616256,
-        "tracks": 4418,
-        "paths": 4419,
-        "geometryCopies": 5739,
-        "score": 19712384
+        "bytes": 611721,
+        "tracks": 1145,
+        "paths": 1145,
+        "geometryCopies": 11583,
+        "score": 5301641
       },
       "intervals": {
-        "bytes": 893212,
-        "tracks": 1242,
-        "paths": 1243,
-        "geometryCopies": 23010,
-        "score": 5980444,
-        "peakVisibleTracks": 303
+        "bytes": 735390,
+        "tracks": 708,
+        "paths": 708,
+        "geometryCopies": 21227,
+        "score": 3635358,
+        "peakVisibleTracks": 109
       },
       "dyadic": {
-        "bytes": 1428914,
+        "bytes": 1782968,
         "tracks": 152,
-        "paths": 153,
-        "geometryCopies": 52152,
-        "score": 2051506,
-        "peakVisibleTracks": 7
+        "paths": 152,
+        "geometryCopies": 64094,
+        "score": 2405560,
+        "peakVisibleTracks": 5
       },
       "hybrid": {
-        "bytes": 1212365,
-        "tracks": 176,
-        "paths": 177,
-        "geometryCopies": 43846,
-        "score": 1933261,
-        "peakVisibleTracks": 20
+        "bytes": 895513,
+        "tracks": 239,
+        "paths": 239,
+        "geometryCopies": 30910,
+        "score": 1874457,
+        "peakVisibleTracks": 25
       }
     },
-    "skippedCandidates": [],
-    "skipReasons": {},
+    "skippedCandidates": [
+      "frames"
+    ],
+    "skipReasons": {
+      "frames": "byte lower bound"
+    },
     "frameError": "zero at sampled grid states",
     "continuousError": "not certified"
   },
-  "phasorReport": null
+  "phasorReport": {
+    "status": "exact",
+    "guarantee": "structural-under-preconditions-not-browser-certified",
+    "effects": [
+      {
+        "target": "story-motion-1",
+        "property": "cx",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-1",
+        "property": "cy",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-1",
+        "property": "opacity",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-2",
+        "property": "cx",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-2",
+        "property": "cy",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-2",
+        "property": "opacity",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-3",
+        "property": "width",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      },
+      {
+        "target": "story-motion-4",
+        "property": "opacity",
+        "lowering": "native-smil-scalar",
+        "rule": "structural-equivalence-candidate",
+        "browserVerification": "not-run"
+      }
+    ],
+    "bytes": 2599
+  },
+  "design": {
+    "revision": 4,
+    "language": "NCM Illustrator-inspired semantic workflow",
+    "conceptualNotProtocolTrace": true,
+    "semanticDescription": "Three actual UTF-8 bytes regroup into four sextets, retaining every bit in order. The resulting Base64 alphabet indices are represented in the output inspector.",
+    "artboard": [
+      320,
+      224
+    ],
+    "visibleText": "title and subtitle only",
+    "timeline": {
+      "in": [
+        0.05,
+        0.2
+      ],
+      "out": [
+        0.53,
+        0.68
+      ],
+      "event": [
+        0.2,
+        0.53
+      ],
+      "result": [
+        0.53,
+        0.82
+      ]
+    },
+    "proof": {
+      "inputHex": "c3a921",
+      "sextets": [
+        48,
+        58,
+        36,
+        33
+      ],
+      "base64": "w6kh"
+    },
+    "stillPhase": 0.5625,
+    "cellPitch": 1
+  }
 }
